@@ -24,12 +24,17 @@ type AttributeMap = HashMap[String, String]
 // is trusted and does NOT go through this path.
 //
 // Writes directly to the OutputStream to avoid allocating a temporary String.
-
 pub func htmlEscape[T](os: &OutputStream, input: const T): void {
     #if T.isNumber || T.isBoolean {
         os << input
     }
     else #if T.isString {
+        #if T.isClass {
+            if input == null {
+                return
+            }
+        }
+
         for ch: input {
             switch ch.0 {
                 '&' => os << "&amp;"
@@ -39,6 +44,11 @@ pub func htmlEscape[T](os: &OutputStream, input: const T): void {
                 '\'' => os << "&#39;"
                 ... => os << ch.0
             }
+        }
+    }
+    else #if T.isOptional {
+        if !!input {
+            htmlEscape(os, *input)
         }
     }
     else {
@@ -58,7 +68,7 @@ macro cxymlHtmlEscape(OS, ARGS) = (module.htmlEscape(OS!, ARGS!))
 
 pub class ViewBase {
     - _attributes: AttributeMap = null;
-    - _parent: Optional[&This] = null;
+    - _parent: &This? = null;
 
     // Attribute management
     func setAttribute(key: String, value: String): void {
@@ -68,7 +78,7 @@ pub class ViewBase {
         _attributes.insert(&&key, &&value)
     }
 
-    const func getAttribute(key: String): Optional[&String] {
+    const func getAttribute(key: String): &String? {
         if _attributes == null {
             return null
         }

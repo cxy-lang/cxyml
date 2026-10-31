@@ -106,6 +106,7 @@ static const char *internToken(CxymlParser *p, const CxymlToken *tok)
 static const char *normaliseText(CxymlParser *p,
                                   const char  *src,
                                   u32          len,
+                                  bool         trimLeading,
                                   bool         trimTrailing)
 {
     // Build a temporary buffer on the stack (text nodes are typically short).
@@ -117,7 +118,8 @@ static const char *normaliseText(CxymlParser *p,
     // A text node that starts with a plain space (e.g. " and cxyml…"
     // immediately after a closing inline tag) carries a meaningful
     // inter-element space that must survive as a single space character.
-    bool   inWs = (len > 0 && (src[0] == '\n' || src[0] == '\r'));
+    bool   inWs = trimLeading ||
+                  (len > 0 && (src[0] == '\n' || src[0] == '\r'));
 
     for (u32 i = 0; i < len; i++) {
         char c = src[i];
@@ -190,7 +192,7 @@ static CxymlAttr *parseAttr(CxymlParser *p)
 // Node parsing  (forward declaration for recursion)
 // ============================================================================
 
-static CxymlNode *parseNode(CxymlParser *p);
+static CxymlNode *parseNode(CxymlParser *p, bool hasPrev);
 
 // ============================================================================
 // Element parsing
@@ -301,7 +303,7 @@ static CxymlNode *parseElement(CxymlParser *p)
             continue;
         }
 
-        CxymlNode *child = parseNode(p);
+        CxymlNode *child = parseNode(p, childTail != NULL);
         if (child == NULL)
             continue; // discarded node (whitespace-only text, comment, EOF) - keep scanning
 
@@ -322,15 +324,23 @@ static CxymlNode *parseElement(CxymlParser *p)
 // Text / interpolation node parsing
 // ============================================================================
 
-static CxymlNode *parseTextNode(CxymlParser *p)
+static CxymlNode *parseTextNode(CxymlParser *p, bool hasPrev)
 {
     CxymlToken  tok  = parserNext(p);
-    // Preserve trailing space when the next token is an interpolation or an
-    // opening tag so that "Built with <a>Cxy</a> and" renders with spaces on
-    // both sides and not "withCxy".
-    bool trimTrailing = !parserCheck(p, CXYML_TOK_INTERP_EXPR) &&
-                        !parserCheck(p, CXYML_TOK_OPEN);
-    const char *normalised = normaliseText(p, tok.start, tok.len, trimTrailing);
+    // Preserve trailing space when the next token is an interpolation or a
+    // child opening tag so that "Built with <a>Cxy</a> and" renders with
+    // spaces on both sides and not "withCxy".  A closing tag '</' ends the
+    // parent element, so surrounding whitespace is trimmed there.
+    // After peeking OPEN the lexer has advanced past '<', so the raw next
+    // character tells us whether it is a closing tag.
+    bool nextIsOpen = parserCheck(p, CXYML_TOK_OPEN) &&
+                      cxymlLexerPeekChar(p->lexer) != '/';
+    bool trimTrailing = !parserCheck(p, CXYML_TOK_INTERP_EXPR) && !nextIsOpen;
+    // Leading space is only meaningful when the text follows a sibling node
+    // (inline content); at the start of a body it is just indentation.
+    bool trimLeading = !hasPrev;
+    const char *normalised =
+        normaliseText(p, tok.start, tok.len, trimLeading, trimTrailing);
 
     // Whitespace-only text: keep as a single space when sitting between inline
     // content (next token is an interpolation), e.g. "{{ a }} {{ b }}" must
@@ -377,7 +387,7 @@ static CxymlNode *parseBody(CxymlParser *p, BodyStopFn shouldStop)
            !parserCheck(p, CXYML_TOK_EOF) &&
            !parserCheck(p, CXYML_TOK_ERROR))
     {
-        CxymlNode *child = parseNode(p);
+        CxymlNode *child = parseNode(p, tail != NULL);
         if (child == NULL)
             continue;
 
@@ -533,7 +543,7 @@ static CxymlNode *parseIfDirective(CxymlParser *p)
 // Top-level node dispatch
 // ============================================================================
 
-static CxymlNode *parseNode(CxymlParser *p)
+static CxymlNode *parseNode(CxymlParser *p, bool hasPrev)
 {
     CxymlToken peek = parserPeek(p);
 
@@ -542,7 +552,7 @@ static CxymlNode *parseNode(CxymlParser *p)
             return parseElement(p);
 
         case CXYML_TOK_TEXT:
-            return parseTextNode(p);
+            return parseTextNode(p, hasPrev);
 
         case CXYML_TOK_INTERP_EXPR:
             return parseInterpNode(p);
@@ -608,7 +618,7 @@ CxymlNode *cxymlParse(CxymlLexer *lexer,
     while (!parserCheck(p, CXYML_TOK_EOF) &&
            !parserCheck(p, CXYML_TOK_ERROR))
     {
-        CxymlNode *node = parseNode(p);
+        CxymlNode *node = parseNode(p, tail != NULL);
         if (node == NULL)
             continue; // whitespace-only text or comment - skip
 

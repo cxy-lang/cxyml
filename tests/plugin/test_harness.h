@@ -46,6 +46,7 @@ int g_errors  = 0;
 // into g_errors.  No stubs needed - avoids symbol conflicts with libcxy-plugin.
 // ============================================================================
 
+#include <cxy/core/format.h>
 #include <cxy/core/log.h>
 #include <cxy/core/mempool.h>
 
@@ -56,7 +57,12 @@ static void testDiagnosticHandler(const Diagnostic *diag, void *ctx)
     (void)ctx;
     if (diag->kind == dkError) {
         g_errors++;
-        fprintf(stderr, "    [error] %s\n", diag->fmt);
+        FormatState state = newFormatState("", true);
+        format(&state, diag->fmt, diag->args);
+        char *msg = formatStateToString(&state);
+        fprintf(stderr, "    [error] %s\n", msg);
+        free(msg);
+        freeFormatState(&state);
     }
 }
 
