@@ -94,7 +94,7 @@ Use `{{ expr }}` to embed any Cxy expression. Values are automatically HTML-esca
 {{ else }}
     <div class="post-grid">
         {{ for post in _posts }}
-            <PostCard post={{ __copy!(post.0) }} />
+            <PostCard post={{ @copy post.0 }} />
         {{ /for }}
     </div>
 {{ /if }}
@@ -106,7 +106,7 @@ Use `{{ for x in collection }}` / `{{ /for }}` to iterate over any enumerable va
 
 ```cxyml
 {{ for post in _posts }}
-    <PostCard post={{ __copy!(post.0) }} />
+    <PostCard post={{ @copy post.0 }} />
 {{ /for }}
 ```
 
@@ -118,7 +118,7 @@ Attributes accept three forms:
 
 ```cxyml
 <a href={{ f"/post/{_post.slug}" }}>Read more</a>
-<PostCard post={{ __copy!(post.0) }} />
+<PostCard post={{ @copy post.0 }} />
 ```
 
 **String literal** — a bare quoted string (no `{{ }}` needed):

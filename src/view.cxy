@@ -24,7 +24,7 @@ type AttributeMap = HashMap[String, String]
 // is trusted and does NOT go through this path.
 //
 // Writes directly to the OutputStream to avoid allocating a temporary String.
-pub func htmlEscape[T](os: &OutputStream, input: const T): void {
+pub func htmlEscape[T](os: &OutputStream, input: &const T): void {
     #if T.isNumber || T.isBoolean {
         os << input
     }
@@ -47,7 +47,7 @@ pub func htmlEscape[T](os: &OutputStream, input: const T): void {
         }
     }
     else #if T.isOptional {
-        if !!input {
+        if input {
             htmlEscape(os, *input)
         }
     }
@@ -107,7 +107,7 @@ pub class ViewBase {
     const func getClass(): String {
         var result = getAttribute("class".S)
         if (result) {
-            return __copy!(*result)
+            return @copy *result
         }
         return null
     }
@@ -130,7 +130,7 @@ pub class ViewBase {
         var id = getAttribute("id".S)
         if id {
             // id is an option to a reference so we need to copy it
-            return __copy!(*id)
+            return @copy *id
         }
         return null
     }
@@ -194,7 +194,11 @@ pub class View: ViewBase {
         // Attributes
         if (_attributes != null) {
             for (key, value: _attributes) {
-                os << " " << key << "=\"" << value << "\""
+                os << " " << key << "=\""
+                if value != null {
+                    os << value
+                }
+                os << "\""
             }
         }
 

@@ -63,7 +63,11 @@ pub class Input: View {
 
         if (_attributes != null) {
             for (key, value: _attributes) {
-                os << " " << key << "=\"" << value << "\""
+                os << " " << key << "=\""
+                if value != null {
+                    os << value
+                }
+                os << "\""
             }
         }
 
