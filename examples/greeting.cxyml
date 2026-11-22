@@ -1,9 +1,9 @@
 <div class="greeting-card">
     <h1>Hello, {{ _name }}!</h1>
-    <p class="greeting-message">{{ _message }}</p>
+    <p class="greeting-message">{{ Fmt("%s", _message.str()) }}</p>
     {{ if _showFooter }}
     <footer class="card-footer">
-        <small>Rendered with cxyml</small>
+        <small>Rendered with cxyml {{ Fmt("%0.2f", 0.23467) }}</small>
     </footer>
     {{ /if }}
 </div>

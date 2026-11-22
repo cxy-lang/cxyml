@@ -56,11 +56,63 @@ pub func htmlEscape[T](os: &OutputStream, input: &const T): void {
     }
 }
 
-// Global macro — callable from any module without an import.
-// The plugin's generated code emits cxymlHtmlEscape(os, expr) for every
-// interpolated expression.  The macro delegates to the real htmlEscape
-// function defined above.
-macro cxymlHtmlEscape(OS, ARGS) = (module.htmlEscape(OS!, ARGS!))
+// ============================================================================
+// CxymlOutputStream — streaming HTML encoder
+// ============================================================================
+
+// An OutputStream wrapper that HTML-escapes all content written to it.
+// Used by the cxyml plugin to encode dynamic interpolations ({{ expr }})
+// and dynamic attribute values without manual escaping calls.
+pub class CxymlOutputStream : OutputStream {
+    - _os: &OutputStream
+
+    func `init`(os: &OutputStream) {
+        _os = os
+    }
+
+    @inline
+    const func os() => _os
+
+    @override
+    func append(str: ^const void, size: u64): u64? {
+        if (str == null || size == 0)
+            return 0`u64
+
+        const p = str !: ^const char
+        var start: u64 = 0
+
+        for i in 0..size {
+            var esc: string = null
+            var escLen: u64 = 0
+
+            switch (p.[i]) {
+                case '&' as char  => { esc = "&amp;";  escLen = 5 }
+                case '<' as char  => { esc = "&lt;";   escLen = 4 }
+                case '>' as char  => { esc = "&gt;";   escLen = 4 }
+                case '"' as char  => { esc = "&quot;"; escLen = 6 }
+                case '\'' as char => { esc = "&#39;";  escLen = 5 }
+                ... => {}
+            }
+
+            if (esc != null) {
+                if (i > start) {
+                    _os.append((p + start) !: ^const void, i - start)
+                }
+                _os.append(esc !: ^const void, escLen)
+                start = i + 1
+            }
+        }
+
+        if (start < size) {
+            _os.append((p + start) !: ^const void, size - start)
+        }
+
+        return size
+    }
+}
+
+// Global macro — instantiates CxymlOutputStream from any module without an import.
+macro cxymlOutputStream(OS) = (module.CxymlOutputStream(OS!))
 
 // ============================================================================
 // ViewBase — attribute management and render contract
@@ -318,4 +370,25 @@ test "View parent-child relationship" {
     ok!(!child.parent())
     parent.addChild(child)
     ok!(!!child.parent())
+}
+
+test "CxymlOutputStream basic escaping" {
+    var out = String()
+    var stream = CxymlOutputStream(&out)
+    stream << "Hello & <world> \" ' !"
+    ok!(out == "Hello &amp; &lt;world&gt; &quot; &#39; !")
+}
+
+test "CxymlOutputStream no escape needed" {
+    var out = String()
+    var stream = CxymlOutputStream(&out)
+    stream << "Clean plain text 123"
+    ok!(out == "Clean plain text 123")
+}
+
+test "CxymlOutputStream numbers and booleans" {
+    var out = String()
+    var stream = CxymlOutputStream(&out)
+    stream << 42 << " < " << 100 << " is " << true
+    ok!(out == "42 &lt; 100 is true")
 }

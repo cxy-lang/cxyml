@@ -23,7 +23,7 @@
 //   appendStatic() — folded into the surrounding static run.
 //
 // Interpolation nodes:
-//   Flush, then:  cxymlHtmlEscape(expr)   (writes escaped value to os)
+//   Flush, then:  _xmlStream << expr      (writes escaped value to _xmlStream)
 //
 // For directive  {{ for var in expr }} … {{ /for }}:
 //   Flush, then emit a ForStmt whose body is generated into a fresh list.
@@ -64,9 +64,10 @@
 // ============================================================================
 
 typedef struct CodegenCtx {
-    CxyPluginContext *ctx;       // plugin context (pool, strings, log)
-    AstNode          *osRef;     // resolved reference to the `os` parameter
-    u32               varCounter; // monotonically increasing suffix for _cxymlN
+    CxyPluginContext *ctx;          // plugin context (pool, strings, log)
+    AstNode          *osRef;        // resolved reference to the `os` parameter
+    AstNode          *xmlStreamRef; // reference to the `_xmlStream` variable
+    u32               varCounter;   // monotonically increasing suffix for _cxymlN
 
     // Static-string fold buffer.
     // Segments are interned const char * values accumulated between dynamic
@@ -162,22 +163,17 @@ static AstNode *makeStreamWrite(CodegenCtx    *cg,
         NULL, NULL);
 }
 
-// Build:   cxymlHtmlEscape(os, expr)
+// Build:   _xmlStream << expr
 static AstNode *makeEscapedWrite(CodegenCtx    *cg,
                                  const FileLoc *loc,
                                  AstNode       *expr)
 {
-    AstNode *escapeFn = makeIdentifier(cg->ctx->pool, loc,
-                                       makeString(cg->ctx->strings,
-                                                  "cxymlHtmlEscape"),
-                                       0, NULL, NULL);
-    // Pass the output stream as the first argument, expression as second.
-    // Macro arguments are a singly-linked list via ->next.
-    AstNode *osArg = deepCloneAstNode(cg->ctx->pool, cg->osRef);
-    osArg->next = expr;
-    AstNode *call = makeMacroCallAstNode(cg->ctx->pool, loc, flgNone,
-                                         escapeFn, osArg, NULL);
-    return makeExprStmt(cg->ctx->pool, loc, flgNone, call, NULL, NULL);
+    return makeExprStmt(
+        cg->ctx->pool, loc, flgNone,
+        makeBinaryExpr(cg->ctx->pool, loc, flgNone,
+                       deepCloneAstNode(cg->ctx->pool, cg->xmlStreamRef),
+                       opShl, expr, NULL, NULL),
+        NULL, NULL);
 }
 
 // ============================================================================
@@ -561,6 +557,43 @@ static bool generateNode(CodegenCtx      *cg,
 }
 
 // ============================================================================
+// Check whether any dynamic interpolations exist in the tree
+// ============================================================================
+
+static bool hasDynamicContent(const CxymlNode *node)
+{
+    for (; node != NULL; node = (const CxymlNode *)node->next) {
+        switch (cxymlNodeKind(node)) {
+            case CXYML_NODE_INTERP:
+                return true;
+            case CXYML_NODE_ELEMENT:
+                if (!node->element.isComponent) {
+                    for (const CxymlAttr *attr = node->element.attrs; attr; attr = attr->next) {
+                        if (attr->interpExpr != NULL)
+                            return true;
+                    }
+                }
+                if (hasDynamicContent(node->element.children))
+                    return true;
+                break;
+            case CXYML_NODE_IF:
+                if (hasDynamicContent(node->ifNode.thenBody))
+                    return true;
+                if (node->ifNode.elseNode && hasDynamicContent(node->ifNode.elseNode))
+                    return true;
+                break;
+            case CXYML_NODE_FOR:
+                if (hasDynamicContent(node->forNode.body))
+                    return true;
+                break;
+            case CXYML_NODE_TEXT:
+                break;
+        }
+    }
+    return false;
+}
+
+// ============================================================================
 // Public entry point
 // ============================================================================
 
@@ -577,14 +610,34 @@ AstNode *cxymlGenerate(CxyPluginContext *ctx,
         return NULL;
     }
 
+    bool hasDynamic = hasDynamicContent(tree);
+
     CodegenCtx cg = {
-        .ctx        = ctx,
-        .osRef      = osRef,
-        .varCounter = 0,
-        .segments   = newDynArray(sizeof(const char *)),
+        .ctx          = ctx,
+        .osRef        = osRef,
+        .xmlStreamRef = NULL,
+        .varCounter   = 0,
+        .segments     = newDynArray(sizeof(const char *)),
     };
 
     AstNodeList stmts = {};
+
+    if (hasDynamic) {
+        const FileLoc *loc = &tree->loc;
+        cstring xmlStreamName = makeString(ctx->strings, "_xmlStream");
+        cg.xmlStreamRef = makeIdentifier(ctx->pool, loc, xmlStreamName, 0, NULL, NULL);
+
+        AstNode *macroFn = makeIdentifier(ctx->pool, loc,
+                                          makeString(ctx->strings,
+                                                     "cxymlOutputStream"),
+                                          0, NULL, NULL);
+        AstNode *osArg = deepCloneAstNode(ctx->pool, osRef);
+        AstNode *macroCall = makeMacroCallAstNode(ctx->pool, loc, flgNone,
+                                                 macroFn, osArg, NULL);
+        AstNode *decl = makeVarDecl(ctx->pool, loc, flgNone,
+                                    xmlStreamName, NULL, macroCall, NULL, NULL);
+        insertAstNode(&stmts, decl);
+    }
 
     for (const CxymlNode *node = tree;
          node;
