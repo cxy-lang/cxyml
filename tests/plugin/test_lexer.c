@@ -354,6 +354,60 @@ static void test_comment_malformed_close(void)
 }
 
 // ============================================================================
+// Lexer - DOCTYPE
+// ============================================================================
+
+static void test_doctype_basic(void)
+{
+    CxymlLexer l;
+    lexerFromStr(&l, "<!DOCTYPE html>");
+    CxymlToken t = cxymlLexerNext(&l);
+    ASSERT_EQ(t.type, CXYML_TOK_DOCTYPE);
+    ASSERT_EQ(t.len, 15);
+    ASSERT_NO_ERRORS();
+}
+
+static void test_doctype_lowercase(void)
+{
+    CxymlLexer l;
+    lexerFromStr(&l, "<!doctype html>");
+    CxymlToken t = cxymlLexerNext(&l);
+    ASSERT_EQ(t.type, CXYML_TOK_DOCTYPE);
+    ASSERT_EQ(t.len, 15);
+    ASSERT_NO_ERRORS();
+}
+
+static void test_doctype_with_legacy_strings(void)
+{
+    CxymlLexer l;
+    lexerFromStr(&l, "<!DOCTYPE html SYSTEM \"about:legacy-compat\">");
+    CxymlToken t = cxymlLexerNext(&l);
+    ASSERT_EQ(t.type, CXYML_TOK_DOCTYPE);
+    ASSERT_EQ(t.len, 44);
+    ASSERT_NO_ERRORS();
+}
+
+static void test_doctype_followed_by_tag(void)
+{
+    CxymlLexer l;
+    lexerFromStr(&l, "<!DOCTYPE html><html");
+    CxymlToken t1 = cxymlLexerNext(&l);
+    ASSERT_EQ(t1.type, CXYML_TOK_DOCTYPE);
+    CxymlToken t2 = cxymlLexerNext(&l);
+    ASSERT_EQ(t2.type, CXYML_TOK_OPEN);
+    ASSERT_NO_ERRORS();
+}
+
+static void test_doctype_unterminated(void)
+{
+    CxymlLexer l;
+    lexerFromStr(&l, "<!DOCTYPE html");
+    CxymlToken t = cxymlLexerNext(&l);
+    ASSERT_EQ(t.type, CXYML_TOK_ERROR);
+    ASSERT_HAS_ERRORS();
+}
+
+// ============================================================================
 // Lexer - Token sequences  (simulate real markup fragments)
 // ============================================================================
 
@@ -885,6 +939,13 @@ void run_lexer_tests(Log *log)
     RUN_TEST(test_comment_followed_by_tag);
     RUN_TEST(test_comment_unterminated);
     RUN_TEST(test_comment_malformed_close);
+
+    SUITE("Lexer - DOCTYPE");
+    RUN_TEST(test_doctype_basic);
+    RUN_TEST(test_doctype_lowercase);
+    RUN_TEST(test_doctype_with_legacy_strings);
+    RUN_TEST(test_doctype_followed_by_tag);
+    RUN_TEST(test_doctype_unterminated);
 
     SUITE("Lexer - Token sequences");
     RUN_TEST(test_seq_open_ident_close);

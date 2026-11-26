@@ -452,6 +452,21 @@ static void test_codegen_two_children_full_str(void)
 }
 
 // ============================================================================
+// Codegen - DOCTYPE declaration (folded into surrounding static run)
+// ============================================================================
+
+static void test_codegen_doctype_folded(void)
+{
+    setupCodegen();
+    AstNode *stmts = parseAndGenerate("<!DOCTYPE html><html lang=\"en\"><head></head><body></body></html>");
+    ASSERT_NOT_NULL(stmts);
+    ASSERT_EQ(countStmts(stmts), 1);
+    ASSERT_STR_EQ(streamWriteStr(stmts), "<!DOCTYPE html><html lang=\"en\"><head></head><body></body></html>");
+    ASSERT_NO_ERRORS();
+    teardownCodegen();
+}
+
+// ============================================================================
 // Codegen - custom components
 //
 // A component is a dynamic boundary: static runs before and after are each
@@ -922,6 +937,9 @@ void run_codegen_tests(Log *log)
     RUN_TEST(test_codegen_nested_outer_tag_in_str);
     RUN_TEST(test_codegen_two_children_stmt_count);
     RUN_TEST(test_codegen_two_children_full_str);
+
+    SUITE("Codegen - DOCTYPE");
+    RUN_TEST(test_codegen_doctype_folded);
 
     SUITE("Codegen - custom components");
     RUN_TEST(test_codegen_component_is_block_stmt);

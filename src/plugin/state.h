@@ -56,6 +56,13 @@ static inline bool isAsciiAlnum(char c)
     return isAsciiAlpha(c) || (c >= '0' && c <= '9');
 }
 
+static inline bool isAsciiCaseEqual(char a, char b)
+{
+    if (a >= 'A' && a <= 'Z') a += 32;
+    if (b >= 'A' && b <= 'Z') b += 32;
+    return a == b;
+}
+
 // ============================================================================
 // Lexer mode
 //
@@ -96,6 +103,7 @@ typedef enum {
     CXYML_TOK_INTERP_EXPR,   // raw expression captured between {{ and }}
     CXYML_TOK_INTERP_CLOSE,  // }}
     CXYML_TOK_COMMENT,       // <!-- ... --> (will be discarded)
+    CXYML_TOK_DOCTYPE,       // <!DOCTYPE ...>
 
     // ---- Structural token emitted inside {{ for … }} headers ----
     CXYML_TOK_IN,            // the keyword 'in' between loop var and range

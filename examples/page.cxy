@@ -82,6 +82,7 @@ pub class BlogPage: View {
     @override
     func render(os: &OutputStream): void {
         cxyml::render("""
+            <!DOCTYPE html>
             <html>
                 <head>
                     <meta charset="UTF-8" />

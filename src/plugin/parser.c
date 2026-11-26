@@ -554,6 +554,13 @@ static CxymlNode *parseNode(CxymlParser *p, bool hasPrev)
         case CXYML_TOK_TEXT:
             return parseTextNode(p, hasPrev);
 
+        case CXYML_TOK_DOCTYPE: {
+            CxymlToken tok = parserNext(p);
+            CxymlNode *node = allocNode(p, CXYML_NODE_TEXT, tok.loc);
+            node->text.value = internToken(p, &tok);
+            return node;
+        }
+
         case CXYML_TOK_INTERP_EXPR:
             return parseInterpNode(p);
 

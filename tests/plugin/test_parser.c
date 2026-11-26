@@ -510,6 +510,44 @@ static void test_parse_comment_between_siblings(void)
 }
 
 // ============================================================================
+// Parser - DOCTYPE
+// ============================================================================
+
+static void test_parse_doctype_root(void)
+{
+    setupParser();
+    CxymlNode *tree = parse("<!DOCTYPE html><html lang=\"en\"></html>");
+    ASSERT_NOT_NULL(tree);
+    ASSERT_EQ(cxymlNodeKind(tree), CXYML_NODE_TEXT);
+    ASSERT_STR_EQ(tree->text.value, "<!DOCTYPE html>");
+
+    CxymlNode *html = nextSibling(tree);
+    ASSERT_NOT_NULL(html);
+    ASSERT_EQ(cxymlNodeKind(html), CXYML_NODE_ELEMENT);
+    ASSERT_STR_EQ(html->element.tag, "html");
+
+    ASSERT_NO_ERRORS();
+    teardownParser();
+}
+
+static void test_parse_doctype_lowercase(void)
+{
+    setupParser();
+    CxymlNode *tree = parse("<!doctype html><div></div>");
+    ASSERT_NOT_NULL(tree);
+    ASSERT_EQ(cxymlNodeKind(tree), CXYML_NODE_TEXT);
+    ASSERT_STR_EQ(tree->text.value, "<!doctype html>");
+
+    CxymlNode *div = nextSibling(tree);
+    ASSERT_NOT_NULL(div);
+    ASSERT_EQ(cxymlNodeKind(div), CXYML_NODE_ELEMENT);
+    ASSERT_STR_EQ(div->element.tag, "div");
+
+    ASSERT_NO_ERRORS();
+    teardownParser();
+}
+
+// ============================================================================
 // Parser - multiple root nodes
 // ============================================================================
 
@@ -1022,6 +1060,10 @@ void run_parser_tests(Log *log)
     SUITE("Parser - comments");
     RUN_TEST(test_parse_comment_discarded);
     RUN_TEST(test_parse_comment_between_siblings);
+
+    SUITE("Parser - DOCTYPE");
+    RUN_TEST(test_parse_doctype_root);
+    RUN_TEST(test_parse_doctype_lowercase);
 
     SUITE("Parser - multiple root nodes");
     RUN_TEST(test_parse_multiple_roots);

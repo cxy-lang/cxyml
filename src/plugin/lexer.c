@@ -237,6 +237,52 @@ static CxymlToken lexComment(CxymlLexer *l, const char *start, FileLoc loc)
 }
 
 // ---------------------------------------------------------------------------
+// DOCTYPE:  <!DOCTYPE ...>
+// The opening '<' and '!' have already been consumed.
+// ---------------------------------------------------------------------------
+
+static bool matchCaseKeyword(const CxymlLexer *l, const char *kw, u32 kwlen)
+{
+    if ((u32)(l->end - l->cur) < kwlen)
+        return false;
+    for (u32 i = 0; i < kwlen; i++) {
+        if (!isAsciiCaseEqual(l->cur[i], kw[i]))
+            return false;
+    }
+    return true;
+}
+
+static CxymlToken lexDoctype(CxymlLexer *l, const char *start, FileLoc loc)
+{
+    // Advance past "DOCTYPE" (7 chars)
+    for (int i = 0; i < 7; i++)
+        lexerAdvanceChar(l);
+
+    // Scan until closing '>'
+    while (!lexerAtEnd(l)) {
+        char c = lexerPeekChar(l);
+        if (c == '"' || c == '\'') {
+            char quote = lexerAdvanceChar(l);
+            while (!lexerAtEnd(l) && lexerPeekChar(l) != quote)
+                lexerAdvanceChar(l);
+            if (!lexerAtEnd(l))
+                lexerAdvanceChar(l); // consume closing quote
+            continue;
+        }
+        if (c == '>') {
+            lexerAdvanceChar(l); // consume '>'
+            FileLoc endLoc = loc;
+            lexerEndLoc(l, &endLoc);
+            return makeToken(CXYML_TOK_DOCTYPE, start,
+                             (u32)(l->cur - start), endLoc);
+        }
+        lexerAdvanceChar(l);
+    }
+
+    return errorToken(l, "cxyml: unterminated '<!DOCTYPE>' declaration");
+}
+
+// ---------------------------------------------------------------------------
 // Quoted string attribute value:  "..." or '...'
 // ---------------------------------------------------------------------------
 
@@ -476,7 +522,18 @@ CxymlToken cxymlLexerNext(CxymlLexer *l)
                 char next = lexerPeekChar(l);
                 if (next == '!') {
                     lexerAdvanceChar(l); // consume '!'
-                    return lexComment(l, l->cur - 2, loc);
+
+                    // Comment: <!-- ... -->
+                    if (lexerPeekChar(l) == '-' && (l->cur + 1) < l->end && l->cur[1] == '-') {
+                        return lexComment(l, l->cur - 2, loc);
+                    }
+
+                    // DOCTYPE: <!DOCTYPE ...> (case-insensitive)
+                    if (matchCaseKeyword(l, "doctype", 7)) {
+                        return lexDoctype(l, l->cur - 2, loc);
+                    }
+
+                    return errorToken(l, "cxyml: expected '<!--' or '<!DOCTYPE' after '<!'");
                 }
 
                 l->mode = CXYML_MODE_TAG;
