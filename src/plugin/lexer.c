@@ -85,12 +85,12 @@ static inline void lexerEndLoc(const CxymlLexer *l, FileLoc *loc)
 
 static inline bool isIdentStart(char c)
 {
-    return isAsciiAlpha(c) || c == '_';
+    return isAsciiAlpha(c) || c == '_' || c == '@';
 }
 
 static inline bool isIdentContinue(char c)
 {
-    return isAsciiAlnum(c) || c == '_' || c == '-' || c == '.';
+    return isAsciiAlnum(c) || c == '_' || c == '-' || c == '.' || c == ':';
 }
 
 // Build a token from already-advanced source positions

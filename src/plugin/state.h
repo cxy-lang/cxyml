@@ -165,6 +165,7 @@ typedef enum {
     CXYML_NODE_INTERP,
     CXYML_NODE_FOR,   // {{ for var in expr }} … {{ /for }}
     CXYML_NODE_IF,    // {{ if expr }} … {{ else if }} … {{ else }} … {{ /if }}
+    CXYML_NODE_INSERT // <@insert view={{ expr }} />
 } CxymlNodeKind;
 
 // Attribute on an element.
@@ -205,7 +206,8 @@ typedef union CxymlNode {
         union {
             // CXYML_NODE_ELEMENT
             struct {
-                const char       *tag;         // interned tag name
+                const char       *tag;         // interned tag name (e.g. "ui-element")
+                const char       *actionFn;    // action hook function name (e.g. "action"), or NULL
                 bool              selfClosing;
                 bool              isComponent; // true when tag[0] is uppercase
                 CxymlAttr        *attrs;
@@ -246,6 +248,14 @@ typedef union CxymlNode {
                 union CxymlNode  *thenBody;   // first body node for this branch
                 union CxymlNode  *elseNode;   // next branch node, or NULL
             } ifNode;
+
+            // CXYML_NODE_INSERT
+            // Represents: <@insert view={{ expr }} />
+            // Inserts an already-constructed View instance by calling its .render(os)
+            struct {
+                const char       *viewExpr;    // raw view expression string
+                FileLoc           viewExprLoc; // source location of viewExpr
+            } insert;
         };
     };
 } CxymlNode;
@@ -259,6 +269,7 @@ typedef union CxymlNode {
 #define CXYML_TAG_INTERP   ((AstTag)0xC003)
 #define CXYML_TAG_FOR      ((AstTag)0xC004)
 #define CXYML_TAG_IF       ((AstTag)0xC005)
+#define CXYML_TAG_INSERT   ((AstTag)0xC006)
 
 static inline CxymlNodeKind cxymlNodeKind(const CxymlNode *n)
 {
@@ -268,6 +279,7 @@ static inline CxymlNodeKind cxymlNodeKind(const CxymlNode *n)
         case 0xC003: return CXYML_NODE_INTERP;
         case 0xC004: return CXYML_NODE_FOR;
         case 0xC005: return CXYML_NODE_IF;
+        case 0xC006: return CXYML_NODE_INSERT;
         default:     return CXYML_NODE_INTERP; // fallback (should not happen)
     }
 }

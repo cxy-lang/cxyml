@@ -286,6 +286,28 @@ static bool generateOpenTag(CodegenCtx      *cg,
 }
 
 // ============================================================================
+// Action hook call:  actionFn("tag")
+// ============================================================================
+
+static AstNode *makeActionCall(CodegenCtx    *cg,
+                               const FileLoc *loc,
+                               const char    *actionFn,
+                               const char    *tag)
+{
+    MemPool *pool    = cg->ctx->pool;
+    StrPool *strings = cg->ctx->strings;
+
+    AstNode *callee = makePath(pool, loc,
+                               makeString(strings, actionFn),
+                               flgNone, NULL);
+    AstNode *arg    = makeStringLiteral(pool, loc,
+                                        makeString(strings, tag),
+                                        NULL, NULL);
+    AstNode *call   = makeCallExpr(pool, loc, callee, arg, flgNone, NULL, NULL);
+    return makeExprStmt(pool, loc, flgNone, call, NULL, NULL);
+}
+
+// ============================================================================
 // Built-in element  (lowercase tag)
 // All static fragments fold into surrounding runs; children are recursed.
 // ============================================================================
@@ -294,6 +316,13 @@ static bool generateBuiltin(CodegenCtx      *cg,
                              const CxymlNode *node,
                              AstNodeList     *stmts)
 {
+    if (node->element.actionFn != NULL) {
+        flushStatic(cg, stmts);
+        insertAstNode(stmts, makeActionCall(cg, &node->loc,
+                                            node->element.actionFn,
+                                            node->element.tag));
+    }
+
     if (!generateOpenTag(cg, node, stmts))
         return false;
 
@@ -336,6 +365,13 @@ static bool generateComponent(CodegenCtx      *cg,
     StrPool       *strings = cg->ctx->strings;
     const FileLoc *loc     = &node->loc;
 
+    if (node->element.actionFn != NULL) {
+        flushStatic(cg, stmts);
+        insertAstNode(stmts, makeActionCall(cg, loc,
+                                            node->element.actionFn,
+                                            node->element.tag));
+    }
+
     // 1. Build constructor argument list from attributes
     AstNodeList ctorArgs = {};
 
@@ -370,7 +406,22 @@ static bool generateComponent(CodegenCtx      *cg,
     AstNode *varDecl  = makeVarDecl(pool, loc, flgNone, varName,
                                     NULL, ctorCall, NULL, NULL);
 
-    // 3.  _cxymlN.render(os)
+    // 3.  _cxymlN.setParent(this)
+    AstNode *varRef2         = makeIdentifier(pool, loc, varName, 0, NULL, NULL);
+    AstNode *setParentIdent  = makeIdentifier(pool, loc,
+                                              makeString(strings, "setParent"),
+                                              0, NULL, NULL);
+    AstNode *setParentMember = makeMemberExpr(pool, loc, flgNone,
+                                              varRef2, setParentIdent, NULL, NULL);
+    AstNode *thisArg         = makePath(pool, loc,
+                                        makeString(strings, "this"),
+                                        flgNone, NULL);
+    AstNode *setParentCall   = makeCallExpr(pool, loc, setParentMember,
+                                            thisArg, flgNone, NULL, NULL);
+    AstNode *setParentStmt   = makeExprStmt(pool, loc, flgNone,
+                                            setParentCall, NULL, NULL);
+
+    // 4.  _cxymlN.render(os)
     AstNode *varRef      = makeIdentifier(pool, loc, varName, 0, NULL, NULL);
     AstNode *renderIdent = makeIdentifier(pool, loc,
                                           makeString(strings, "render"),
@@ -383,9 +434,10 @@ static bool generateComponent(CodegenCtx      *cg,
     AstNode *renderStmt  = makeExprStmt(pool, loc, flgNone,
                                         renderCall, NULL, NULL);
 
-    varDecl->next = renderStmt;
+    varDecl->next       = setParentStmt;
+    setParentStmt->next = renderStmt;
 
-    // 4. Component is a dynamic boundary — flush static, then insert block
+    // 5. Component is a dynamic boundary — flush static, then insert block
     flushStatic(cg, stmts);
     insertAstNode(stmts, makeBlockStmt(pool, loc, varDecl, NULL, NULL));
     return true;
@@ -524,6 +576,71 @@ static bool generateFor(CodegenCtx      *cg,
 }
 
 // ============================================================================
+// Insert directive  <@insert view={{ expr }} />  —  dynamic boundary
+//
+// Generates:
+//   (expr).render(os)
+// ============================================================================
+
+static bool generateInsert(CodegenCtx      *cg,
+                           const CxymlNode *node,
+                           AstNodeList     *stmts)
+{
+    MemPool       *pool    = cg->ctx->pool;
+    StrPool       *strings = cg->ctx->strings;
+    const FileLoc *loc     = &node->loc;
+
+    AstNode *viewExpr = cxyParseExpression(cg->ctx,
+                                           node->insert.viewExpr,
+                                           strlen(node->insert.viewExpr),
+                                           &node->insert.viewExprLoc);
+    if (viewExpr == NULL)
+        return false;
+
+    // Flush any static HTML accumulated before inserting the view
+    flushStatic(cg, stmts);
+
+    // 1. var _cxymlN = viewExpr
+    cstring  varName = nextVarName(cg);
+    AstNode *varDecl = makeVarDecl(pool, loc, flgNone, varName,
+                                   NULL, viewExpr, NULL, NULL);
+
+    // 2. _cxymlN.setParent(this)
+    AstNode *varRef1         = makeIdentifier(pool, loc, varName, 0, NULL, NULL);
+    AstNode *setParentIdent  = makeIdentifier(pool, loc,
+                                              makeString(strings, "setParent"),
+                                              0, NULL, NULL);
+    AstNode *setParentMember = makeMemberExpr(pool, loc, flgNone,
+                                              varRef1, setParentIdent, NULL, NULL);
+    AstNode *thisArg         = makePath(pool, loc,
+                                        makeString(strings, "this"),
+                                        flgNone, NULL);
+    AstNode *setParentCall   = makeCallExpr(pool, loc, setParentMember,
+                                            thisArg, flgNone, NULL, NULL);
+    AstNode *setParentStmt   = makeExprStmt(pool, loc, flgNone,
+                                            setParentCall, NULL, NULL);
+
+    // 3. _cxymlN.render(os)
+    AstNode *varRef2     = makeIdentifier(pool, loc, varName, 0, NULL, NULL);
+    AstNode *renderIdent = makeIdentifier(pool, loc,
+                                          makeString(strings, "render"),
+                                          0, NULL, NULL);
+    AstNode *memberExpr  = makeMemberExpr(pool, loc, flgNone,
+                                          varRef2, renderIdent, NULL, NULL);
+    AstNode *renderCall  = makeCallExpr(pool, loc, memberExpr,
+                                        deepCloneAstNode(pool, cg->osRef),
+                                        flgNone, NULL, NULL);
+    AstNode *renderStmt  = makeExprStmt(pool, loc, flgNone,
+                                        renderCall, NULL, NULL);
+
+    varDecl->next       = setParentStmt;
+    setParentStmt->next = renderStmt;
+
+    insertAstNode(stmts, makeBlockStmt(pool, loc, varDecl, NULL, NULL));
+    return true;
+}
+
+// ============================================================================
 // Node dispatch
 // ============================================================================
 
@@ -549,6 +666,9 @@ static bool generateNode(CodegenCtx      *cg,
 
         case CXYML_NODE_IF:
             return generateIf(cg, node, stmts);
+
+        case CXYML_NODE_INSERT:
+            return generateInsert(cg, node, stmts);
     }
 
     // unreachable
@@ -566,6 +686,8 @@ static bool hasDynamicContent(const CxymlNode *node)
         switch (cxymlNodeKind(node)) {
             case CXYML_NODE_INTERP:
                 return true;
+            case CXYML_NODE_INSERT:
+                break;
             case CXYML_NODE_ELEMENT:
                 if (!node->element.isComponent) {
                     for (const CxymlAttr *attr = node->element.attrs; attr; attr = attr->next) {

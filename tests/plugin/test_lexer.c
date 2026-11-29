@@ -170,6 +170,16 @@ static void test_ident_underscore(void)
     ASSERT_NO_ERRORS();
 }
 
+static void test_ident_at_prefix(void)
+{
+    CxymlLexer l;
+    lexerFromTagStr(&l, "@insert");
+    CxymlToken t = cxymlLexerNext(&l);
+    ASSERT_EQ(t.type, CXYML_TOK_IDENT);
+    ASSERT_STRN_EQ(t.start, t.len, "@insert");
+    ASSERT_NO_ERRORS();
+}
+
 // ============================================================================
 // Lexer - Strings
 // ============================================================================
@@ -915,6 +925,7 @@ void run_lexer_tests(Log *log)
     RUN_TEST(test_ident_with_hyphen);
     RUN_TEST(test_ident_with_dot);
     RUN_TEST(test_ident_underscore);
+    RUN_TEST(test_ident_at_prefix);
 
     SUITE("Lexer - Strings");
     RUN_TEST(test_string_double_quote);

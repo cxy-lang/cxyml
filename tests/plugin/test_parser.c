@@ -548,6 +548,99 @@ static void test_parse_doctype_lowercase(void)
 }
 
 // ============================================================================
+// Parser - insert directive (<@insert view={{ expr }} />)
+// ============================================================================
+
+static void test_parse_insert_directive(void)
+{
+    setupParser();
+    CxymlNode *tree = parse("<@insert view={{ child }} />");
+    ASSERT_NOT_NULL(tree);
+    ASSERT_EQ(cxymlNodeKind(tree), CXYML_NODE_INSERT);
+    ASSERT_STR_EQ(tree->insert.viewExpr, " child ");
+    ASSERT_NO_ERRORS();
+    teardownParser();
+}
+
+static void test_parse_insert_nested_in_element(void)
+{
+    setupParser();
+    CxymlNode *tree = parse("<main><@insert view={{ body }} /></main>");
+    ASSERT_NOT_NULL(tree);
+    ASSERT_EQ(cxymlNodeKind(tree), CXYML_NODE_ELEMENT);
+    ASSERT_STR_EQ(tree->element.tag, "main");
+
+    CxymlNode *child = firstChild(tree);
+    ASSERT_NOT_NULL(child);
+    ASSERT_EQ(cxymlNodeKind(child), CXYML_NODE_INSERT);
+    ASSERT_STR_EQ(child->insert.viewExpr, " body ");
+    ASSERT_NO_ERRORS();
+    teardownParser();
+}
+
+static void test_parse_insert_missing_view_error(void)
+{
+    setupParser();
+    CxymlNode *tree = parse("<@insert />");
+    ASSERT_NULL(tree);
+    ASSERT_HAS_ERRORS();
+    teardownParser();
+}
+
+// ============================================================================
+// Parser - action hook tags (<@action:tag />)
+// ============================================================================
+
+static void test_parse_action_builtin(void)
+{
+    setupParser();
+    CxymlNode *tree = parse("<@action:ui-element attr=\"Hello\" />");
+    ASSERT_NOT_NULL(tree);
+    ASSERT_EQ(cxymlNodeKind(tree), CXYML_NODE_ELEMENT);
+    ASSERT_STR_EQ(tree->element.tag, "ui-element");
+    ASSERT_NOT_NULL(tree->element.actionFn);
+    ASSERT_STR_EQ(tree->element.actionFn, "action");
+    ASSERT_FALSE(tree->element.isComponent);
+    ASSERT_TRUE(tree->element.selfClosing);
+    ASSERT_NOT_NULL(tree->element.attrs);
+    ASSERT_STR_EQ(tree->element.attrs->name, "attr");
+    ASSERT_STR_EQ(tree->element.attrs->value, "Hello");
+    ASSERT_NO_ERRORS();
+    teardownParser();
+}
+
+static void test_parse_action_with_children(void)
+{
+    setupParser();
+    CxymlNode *tree = parse("<@log:div class=\"box\"><span>Hi</span></@log:div>");
+    ASSERT_NOT_NULL(tree);
+    ASSERT_EQ(cxymlNodeKind(tree), CXYML_NODE_ELEMENT);
+    ASSERT_STR_EQ(tree->element.tag, "div");
+    ASSERT_NOT_NULL(tree->element.actionFn);
+    ASSERT_STR_EQ(tree->element.actionFn, "log");
+
+    CxymlNode *child = firstChild(tree);
+    ASSERT_NOT_NULL(child);
+    ASSERT_STR_EQ(child->element.tag, "span");
+    ASSERT_NO_ERRORS();
+    teardownParser();
+}
+
+static void test_parse_action_component(void)
+{
+    setupParser();
+    CxymlNode *tree = parse("<@track:Card title=\"Test\" />");
+    ASSERT_NOT_NULL(tree);
+    ASSERT_EQ(cxymlNodeKind(tree), CXYML_NODE_ELEMENT);
+    ASSERT_STR_EQ(tree->element.tag, "Card");
+    ASSERT_NOT_NULL(tree->element.actionFn);
+    ASSERT_STR_EQ(tree->element.actionFn, "track");
+    ASSERT_TRUE(tree->element.isComponent);
+    ASSERT_NO_ERRORS();
+    teardownParser();
+}
+
+// ============================================================================
 // Parser - multiple root nodes
 // ============================================================================
 
@@ -1064,6 +1157,16 @@ void run_parser_tests(Log *log)
     SUITE("Parser - DOCTYPE");
     RUN_TEST(test_parse_doctype_root);
     RUN_TEST(test_parse_doctype_lowercase);
+
+    SUITE("Parser - insert directive");
+    RUN_TEST(test_parse_insert_directive);
+    RUN_TEST(test_parse_insert_nested_in_element);
+    RUN_TEST(test_parse_insert_missing_view_error);
+
+    SUITE("Parser - action hook tags");
+    RUN_TEST(test_parse_action_builtin);
+    RUN_TEST(test_parse_action_with_children);
+    RUN_TEST(test_parse_action_component);
 
     SUITE("Parser - multiple root nodes");
     RUN_TEST(test_parse_multiple_roots);

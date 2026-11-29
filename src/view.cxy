@@ -121,6 +121,38 @@ macro cxymlOutputStream(OS) = (module.CxymlOutputStream(OS!))
 pub class ViewBase {
     - _attributes: AttributeMap = null;
     - _parent: &This? = null;
+    - _rootParent: &This? = null;
+
+    // Parent management
+    @inline
+    func setParent(parent: &This): void {
+        _parent = parent
+    }
+
+    @inline
+    const func parent() => _parent
+
+    // A cached reference to the genesis (root) view.
+    @inline
+    func rootParent() {
+        if _rootParent != null {
+            return _rootParent
+        }
+        if _parent == null {
+            return null
+        }
+
+        var p = _parent
+        while p {
+            var next = (*p)._parent
+            if next == null {
+                _rootParent = p
+                return p
+            }
+            p = next
+        }
+        return null
+    }
 
     // Attribute management
     func setAttribute(key: String, value: String): void {

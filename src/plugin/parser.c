@@ -87,6 +87,7 @@ static CxymlNode *allocNode(CxymlParser *p, CxymlNodeKind kind, FileLoc loc)
         case CXYML_NODE_INTERP:  node->tag = CXYML_TAG_INTERP;  break;
         case CXYML_NODE_FOR:     node->tag = CXYML_TAG_FOR;     break;
         case CXYML_NODE_IF:      node->tag = CXYML_TAG_IF;      break;
+        case CXYML_NODE_INSERT:  node->tag = CXYML_TAG_INSERT;  break;
     }
 
     node->loc = loc;
@@ -198,6 +199,82 @@ static CxymlNode *parseNode(CxymlParser *p, bool hasPrev);
 // Element parsing
 // ============================================================================
 
+//  insert_dir ::= '<@insert' attr* ( '/>' | '>' ( '</@insert>' )? )
+static CxymlNode *parseInsertDirective(CxymlParser *p, CxymlToken openTok)
+{
+    // Parse attributes
+    CxymlAttr *attrHead = NULL;
+    CxymlAttr *attrTail = NULL;
+
+    while (!parserCheck(p, CXYML_TOK_CLOSE) &&
+           !parserCheck(p, CXYML_TOK_SLASH) &&
+           !parserCheck(p, CXYML_TOK_EOF) &&
+           !parserCheck(p, CXYML_TOK_ERROR))
+    {
+        CxymlAttr *attr = parseAttr(p);
+        if (attr == NULL)
+            return NULL;
+
+        if (attrTail) {
+            attrTail->next = attr;
+            attrTail       = attr;
+        }
+        else {
+            attrHead = attrTail = attr;
+        }
+    }
+
+    // Find the 'view' attribute
+    const char *viewExpr = NULL;
+    FileLoc     viewExprLoc = openTok.loc;
+
+    for (CxymlAttr *attr = attrHead; attr; attr = attr->next) {
+        if (strcmp(attr->name, "view") == 0) {
+            if (attr->interpExpr != NULL) {
+                viewExpr = attr->interpExpr;
+                viewExprLoc = attr->valueLoc;
+            }
+            break;
+        }
+    }
+
+    if (viewExpr == NULL) {
+        logError(p->L, &openTok.loc,
+                 "cxyml: <@insert> requires a 'view={{ expr }}' attribute",
+                 NULL);
+        return NULL;
+    }
+
+    // Self-closing: '/>'
+    if (parserMatch(p, CXYML_TOK_SLASH, NULL)) {
+        if (!parserExpect(p, CXYML_TOK_CLOSE, NULL))
+            return NULL;
+    }
+    else {
+        // Void or closed: '>'
+        if (!parserExpect(p, CXYML_TOK_CLOSE, NULL))
+            return NULL;
+
+        // Optional closing tag '</@insert>' if present
+        if (parserCheck(p, CXYML_TOK_OPEN) && cxymlLexerPeekChar(p->lexer) == '/') {
+            parserNext(p); // consume '<'
+            parserNext(p); // consume '/'
+            CxymlToken closingTag;
+            if (parserExpect(p, CXYML_TOK_IDENT, &closingTag)) {
+                const char *closingName = internToken(p, &closingTag);
+                if (strcmp(closingName, "@insert") == 0) {
+                    parserExpect(p, CXYML_TOK_CLOSE, NULL);
+                }
+            }
+        }
+    }
+
+    CxymlNode *node          = allocNode(p, CXYML_NODE_INSERT, openTok.loc);
+    node->insert.viewExpr    = viewExpr;
+    node->insert.viewExprLoc = viewExprLoc;
+    return node;
+}
+
 //  element ::= '<' IDENT attr* ( '/>' | '>' node* '</' IDENT '>' )
 static CxymlNode *parseElement(CxymlParser *p)
 {
@@ -213,10 +290,25 @@ static CxymlNode *parseElement(CxymlParser *p)
     if (!parserExpect(p, CXYML_TOK_IDENT, &tagTok))
         return NULL;
 
-    const char *tag = internToken(p, &tagTok);
+    const char *rawTag = internToken(p, &tagTok);
+    if (strcmp(rawTag, "@insert") == 0)
+        return parseInsertDirective(p, openTok);
+
+    const char *actionFn = NULL;
+    const char *tag      = rawTag;
+
+    // Check for @action:tag syntax
+    if (rawTag[0] == '@') {
+        const char *colon = strchr(rawTag, ':');
+        if (colon != NULL && colon > rawTag + 1 && *(colon + 1) != '\0') {
+            actionFn = makeStringSized(p->strings, rawTag + 1, (u32)(colon - (rawTag + 1)));
+            tag      = makeString(p->strings, colon + 1);
+        }
+    }
 
     CxymlNode *node              = allocNode(p, CXYML_NODE_ELEMENT, openTok.loc);
     node->element.tag            = tag;
+    node->element.actionFn       = actionFn;
     node->element.isComponent    = (tag[0] >= 'A' && tag[0] <= 'Z');
 
     // Parse attributes
@@ -275,10 +367,10 @@ static CxymlNode *parseElement(CxymlParser *p)
                     return NULL;
 
                 const char *closingName = internToken(p, &closingTag);
-                if (closingName != tag) {
+                if (closingName != rawTag && closingName != tag) {
                     logError(p->L, &closingTag.loc,
                              "cxyml: mismatched closing tag: expected '</{s}>' but found '</{s}>'",
-                             (FormatArg[]){{.s = tag}, {.s = closingName}});
+                             (FormatArg[]){{.s = rawTag}, {.s = closingName}});
                     return NULL;
                 }
 

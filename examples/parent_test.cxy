@@ -1,0 +1,35 @@
+import plugin "cxyml" as cxyml
+import { View } from "../src/view.cxy"
+
+class Child: View {
+    func `init`() {}
+
+    @override
+    func render(os: &OutputStream): void {
+        var p = this.parent()
+        if (p) {
+            os << "Child knows its parent!"
+        } else {
+            os << "Child is an orphan"
+        }
+    }
+}
+
+class Parent: View {
+    func `init`() {}
+
+    @override
+    func render(os: &OutputStream): void {
+        cxyml::render("""
+            <div class="parent">
+                <Child />
+            </div>
+        """)
+    }
+}
+
+func main(): i32 {
+    var p = Parent()
+    p.render(&stdout)
+    return 0
+}

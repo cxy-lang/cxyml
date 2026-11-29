@@ -488,10 +488,10 @@ static void test_codegen_component_is_block_stmt(void)
 static void test_codegen_component_inner_stmt_count(void)
 {
     setupCodegen();
-    // Block body: var _cxyml0 = MyComp()   +   _cxyml0.render(os)  = 2
+    // Block body: var _cxyml0 = MyComp()  +  _cxyml0.setParent(this)  +  _cxyml0.render(os)  = 3
     AstNode *stmts = parseAndGenerate("<MyComp />");
     ASSERT_NOT_NULL(stmts);
-    ASSERT_EQ(countStmts(blockBody(stmts)), 2);
+    ASSERT_EQ(countStmts(blockBody(stmts)), 3);
     ASSERT_NO_ERRORS();
     teardownCodegen();
 }
@@ -552,12 +552,36 @@ static void test_codegen_component_ctor_path_name(void)
     teardownCodegen();
 }
 
+static void test_codegen_component_set_parent_stmt(void)
+{
+    setupCodegen();
+    AstNode *stmts = parseAndGenerate("<MyComp />");
+    ASSERT_NOT_NULL(stmts);
+    const AstNode *setParentStmt = blockBody(stmts)->next;
+    ASSERT_NOT_NULL(setParentStmt);
+    ASSERT_TRUE(nodeIs(setParentStmt, ExprStmt));
+
+    const AstNode *call = setParentStmt->exprStmt.expr;
+    ASSERT_TRUE(nodeIs(call, CallExpr));
+    const AstNode *callee = call->callExpr.callee;
+    ASSERT_TRUE(nodeIs(callee, MemberExpr));
+    ASSERT_STR_EQ(callee->memberExpr.member->ident.value, "setParent");
+
+    const AstNode *arg = call->callExpr.args;
+    ASSERT_NOT_NULL(arg);
+    ASSERT_TRUE(nodeIs(arg, Path));
+    ASSERT_STR_EQ(arg->path.elements->pathElement.name, "this");
+
+    ASSERT_NO_ERRORS();
+    teardownCodegen();
+}
+
 static void test_codegen_component_render_is_expr_stmt(void)
 {
     setupCodegen();
     AstNode *stmts = parseAndGenerate("<MyComp />");
     ASSERT_NOT_NULL(stmts);
-    const AstNode *renderStmt = blockBody(stmts)->next;
+    const AstNode *renderStmt = blockBody(stmts)->next->next;
     ASSERT_NOT_NULL(renderStmt);
     ASSERT_TRUE(nodeIs(renderStmt, ExprStmt));
     ASSERT_NO_ERRORS();
@@ -569,7 +593,7 @@ static void test_codegen_component_render_is_member_call(void)
     setupCodegen();
     AstNode *stmts     = parseAndGenerate("<MyComp />");
     ASSERT_NOT_NULL(stmts);
-    const AstNode *call = blockBody(stmts)->next->exprStmt.expr;
+    const AstNode *call = blockBody(stmts)->next->next->exprStmt.expr;
     ASSERT_TRUE(nodeIs(call, CallExpr));
 
     // Callee is a MemberExpr  _cxyml0.render
@@ -777,9 +801,60 @@ static void test_codegen_non_void_not_self_closed(void)
 }
 
 // ============================================================================
+// Codegen - action hook tags (<@action:tag />)
+// ============================================================================
+
+static void test_codegen_action_builtin(void)
+{
+    setupCodegen();
+    AstNode *stmts = parseAndGenerate("<@action:ui-element attr=\"Hello\" />");
+    ASSERT_NOT_NULL(stmts);
+    // 2 statements: action("ui-element") and os << "<ui-element attr=\"Hello\" />"
+    ASSERT_EQ(countStmts(stmts), 2);
+
+    // First statement is the action call
+    const AstNode *stmt0 = nthStmt(stmts, 0);
+    ASSERT_TRUE(nodeIs(stmt0, ExprStmt));
+    const AstNode *call0 = stmt0->exprStmt.expr;
+    ASSERT_TRUE(nodeIs(call0, CallExpr));
+    ASSERT_TRUE(nodeIs(call0->callExpr.callee, Path));
+    ASSERT_STR_EQ(call0->callExpr.callee->path.elements->pathElement.name, "action");
+    ASSERT_STR_EQ(call0->callExpr.args->stringLiteral.value, "ui-element");
+
+    // Second statement is the element stream write
+    const AstNode *stmt1 = nthStmt(stmts, 1);
+    ASSERT_TRUE(isStreamWrite(stmt1));
+    ASSERT_STR_EQ(streamWriteStr(stmt1), "<ui-element attr=\"Hello\" />");
+
+    ASSERT_NO_ERRORS();
+    teardownCodegen();
+}
+
+static void test_codegen_action_component(void)
+{
+    setupCodegen();
+    AstNode *stmts = parseAndGenerate("<@track:MyComp />");
+    ASSERT_NOT_NULL(stmts);
+    // 2 statements: track("MyComp") and BlockStmt(MyComp)
+    ASSERT_EQ(countStmts(stmts), 2);
+
+    const AstNode *stmt0 = nthStmt(stmts, 0);
+    ASSERT_TRUE(nodeIs(stmt0, ExprStmt));
+    const AstNode *call0 = stmt0->exprStmt.expr;
+    ASSERT_TRUE(nodeIs(call0, CallExpr));
+    ASSERT_TRUE(nodeIs(call0->callExpr.callee, Path));
+    ASSERT_STR_EQ(call0->callExpr.callee->path.elements->pathElement.name, "track");
+    ASSERT_STR_EQ(call0->callExpr.args->stringLiteral.value, "MyComp");
+
+    const AstNode *stmt1 = nthStmt(stmts, 1);
+    ASSERT_TRUE(nodeIs(stmt1, BlockStmt));
+
+    ASSERT_NO_ERRORS();
+    teardownCodegen();
+}
+
+// ============================================================================
 // Codegen - multiple roots
-//
-// Multiple root nodes with no dynamic content fold into a single write.
 // ============================================================================
 
 static void test_codegen_multiple_roots_count(void)
@@ -948,6 +1023,7 @@ void run_codegen_tests(Log *log)
     RUN_TEST(test_codegen_component_var_name);
     RUN_TEST(test_codegen_component_ctor_is_call);
     RUN_TEST(test_codegen_component_ctor_path_name);
+    RUN_TEST(test_codegen_component_set_parent_stmt);
     RUN_TEST(test_codegen_component_render_is_expr_stmt);
     RUN_TEST(test_codegen_component_render_is_member_call);
     RUN_TEST(test_codegen_component_counter_increments);
@@ -967,6 +1043,10 @@ void run_codegen_tests(Log *log)
     RUN_TEST(test_codegen_void_meta);
     RUN_TEST(test_codegen_void_hr);
     RUN_TEST(test_codegen_non_void_not_self_closed);
+
+    SUITE("Codegen - action hook tags");
+    RUN_TEST(test_codegen_action_builtin);
+    RUN_TEST(test_codegen_action_component);
 
     SUITE("Codegen - multiple roots (folded to one write)");
     RUN_TEST(test_codegen_multiple_roots_count);

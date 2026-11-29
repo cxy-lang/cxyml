@@ -1,0 +1,49 @@
+import plugin "cxyml" as cxyml
+import { View } from "../src/view.cxy"
+
+class ChildComponent: View {
+    - _msg: String
+
+    func `init`(msg: String) {
+        _msg = &&msg
+    }
+
+    @override
+    func render(os: &OutputStream): void {
+        var p = this.parent()
+        if (p) {
+            cxyml::render("<em>{{ _msg }} (reparented to container!)</em>")
+        } else {
+            cxyml::render("<em>{{ _msg }}</em>")
+        }
+    }
+}
+
+class ContainerComponent: View {
+    - _title: String
+    - _child: View
+
+    func `init`(title: String, child: View) {
+        _title = &&title
+        _child = &&child
+    }
+
+    @override
+    func render(os: &OutputStream): void {
+        cxyml::render("""
+            <div class="box">
+                <h3>{{ _title }}</h3>
+                <div class="body">
+                    <@insert view={{ _child }} />
+                </div>
+            </div>
+        """)
+    }
+}
+
+func main(): i32 {
+    var child = ChildComponent("Injected child content!".S)
+    var container = ContainerComponent("Container Header".S, child)
+    container.render(&stdout)
+    return 0
+}

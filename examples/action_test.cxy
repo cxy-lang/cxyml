@@ -1,0 +1,50 @@
+import plugin "cxyml" as cxyml
+import { View } from "../src/view.cxy"
+
+// Global/free action function
+func globalAction(tag: string): void {
+    println("GLOBAL ACTION: ", tag)
+}
+
+// Component using a member action method
+class MemberDemo: View {
+    func `init`() {}
+
+    func memberAction(tag: string): void {
+        println("MEMBER ACTION: ", tag)
+    }
+
+    @override
+    func render(os: &OutputStream): void {
+        cxyml::render("""
+            <div class="member">
+                <@memberAction:ui-element attr="Hello" />
+            </div>
+        """)
+    }
+}
+
+// Component using global action function
+class GlobalDemo: View {
+    func `init`() {}
+
+    @override
+    func render(os: &OutputStream): void {
+        cxyml::render("""
+            <div class="global">
+                <@globalAction:button class="btn">Click</@globalAction:button>
+            </div>
+        """)
+    }
+}
+
+func main(): i32 {
+    var m = MemberDemo()
+    m.render(&stdout)
+    println()
+
+    var g = GlobalDemo()
+    g.render(&stdout)
+    println()
+    return 0
+}
