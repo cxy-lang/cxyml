@@ -150,6 +150,14 @@ static cstring nextVarName(CodegenCtx *cg)
     return makeStringf(cg->ctx->strings, "_cxyml%u", cg->varCounter++);
 }
 
+static inline AstNode *parseExpr(CodegenCtx    *cg,
+                                 const char    *code,
+                                 size_t         len,
+                                 const FileLoc *loc)
+{
+    return cxyParseExpressionWithStructs(cg->ctx, code, len, loc);
+}
+
 // Build:   os << <rhs>
 static AstNode *makeStreamWrite(CodegenCtx    *cg,
                                 const FileLoc *loc,
@@ -220,10 +228,10 @@ static bool generateInterp(CodegenCtx      *cg,
                             const CxymlNode *node,
                             AstNodeList     *stmts)
 {
-    AstNode *expr = cxyParseExpression(cg->ctx,
-                                       node->interp.expr,
-                                       strlen(node->interp.expr),
-                                       &node->interp.exprLoc);
+    AstNode *expr = parseExpr(cg,
+                              node->interp.expr,
+                              strlen(node->interp.expr),
+                              &node->interp.exprLoc);
     if (expr == NULL)
         return false;
 
@@ -254,20 +262,22 @@ static bool generateOpenTag(CodegenCtx      *cg,
             // Flush static buffer accumulated so far (e.g. "<div class=\"btn\"")
             flushStatic(cg, stmts);
 
-            AstNode *expr = cxyParseExpression(cg->ctx,
-                                               attr->interpExpr,
-                                               strlen(attr->interpExpr),
-                                               &attr->valueLoc);
+            AstNode *expr = parseExpr(cg,
+                                      attr->interpExpr,
+                                      strlen(attr->interpExpr),
+                                      &attr->valueLoc);
             if (expr == NULL)
                 return false;
 
-            // Emit: cxymlRenderAttribute(os, expr)
+            // Emit: cxymlRenderAttribute(os, _xmlStream, expr)
             AstNode *renderAttrFn = makeIdentifier(cg->ctx->pool, &attr->valueLoc,
                                                    makeString(cg->ctx->strings,
                                                               "cxymlRenderAttribute"),
                                                    0, NULL, NULL);
-            AstNode *osArg = deepCloneAstNode(cg->ctx->pool, cg->osRef);
-            osArg->next = expr;
+            AstNode *osArg        = deepCloneAstNode(cg->ctx->pool, cg->osRef);
+            AstNode *xmlStreamArg = deepCloneAstNode(cg->ctx->pool, cg->xmlStreamRef);
+            osArg->next           = xmlStreamArg;
+            xmlStreamArg->next    = expr;
             AstNode *call = makeMacroCallAstNode(cg->ctx->pool, &attr->valueLoc, flgNone,
                                                  renderAttrFn, osArg, NULL);
             insertAstNode(stmts, makeExprStmt(cg->ctx->pool, &attr->valueLoc, flgNone, call, NULL, NULL));
@@ -280,10 +290,10 @@ static bool generateOpenTag(CodegenCtx      *cg,
             appendStatic(cg, &attr->nameLoc, prefix);
             flushStatic(cg, stmts);
 
-            AstNode *expr = cxyParseExpression(cg->ctx,
-                                               attr->interpExpr,
-                                               strlen(attr->interpExpr),
-                                               &attr->valueLoc);
+            AstNode *expr = parseExpr(cg,
+                                      attr->interpExpr,
+                                      strlen(attr->interpExpr),
+                                      &attr->valueLoc);
             if (expr == NULL)
                 return false;
 
@@ -416,10 +426,10 @@ static bool generateComponent(CodegenCtx      *cg,
             continue; // skip unnamed custom attribute expressions for constructor args
 
         if (attr->interpExpr != NULL) {
-            argExpr = cxyParseExpression(cg->ctx,
-                                         attr->interpExpr,
-                                         strlen(attr->interpExpr),
-                                         &attr->valueLoc);
+            argExpr = parseExpr(cg,
+                                attr->interpExpr,
+                                strlen(attr->interpExpr),
+                                &attr->valueLoc);
             if (argExpr == NULL)
                 return false;
         }
@@ -519,10 +529,10 @@ static AstNode *buildIfNode(CodegenCtx *cg, const CxymlNode *node)
         return thenBlock;
 
     // if / else-if branch: parse condition
-    AstNode *condExpr = cxyParseExpression(cg->ctx,
-                                           node->ifNode.condition,
-                                           strlen(node->ifNode.condition),
-                                           &node->ifNode.condLoc);
+    AstNode *condExpr = parseExpr(cg,
+                                  node->ifNode.condition,
+                                  strlen(node->ifNode.condition),
+                                  &node->ifNode.condLoc);
     if (condExpr == NULL)
         return NULL;
 
@@ -573,10 +583,10 @@ static bool generateFor(CodegenCtx      *cg,
                                    NULL, NULL, NULL, NULL);
 
     // Range expression
-    AstNode *rangeExpr = cxyParseExpression(cg->ctx,
-                                            node->forNode.iterExpr,
-                                            strlen(node->forNode.iterExpr),
-                                            &node->forNode.exprLoc);
+    AstNode *rangeExpr = parseExpr(cg,
+                                   node->forNode.iterExpr,
+                                   strlen(node->forNode.iterExpr),
+                                   &node->forNode.exprLoc);
     if (rangeExpr == NULL)
         return false;
 
@@ -627,10 +637,10 @@ static bool generateInsert(CodegenCtx      *cg,
     StrPool       *strings = cg->ctx->strings;
     const FileLoc *loc     = &node->loc;
 
-    AstNode *viewExpr = cxyParseExpression(cg->ctx,
-                                           node->insert.viewExpr,
-                                           strlen(node->insert.viewExpr),
-                                           &node->insert.viewExprLoc);
+    AstNode *viewExpr = parseExpr(cg,
+                                  node->insert.viewExpr,
+                                  strlen(node->insert.viewExpr),
+                                  &node->insert.viewExprLoc);
     if (viewExpr == NULL)
         return false;
 

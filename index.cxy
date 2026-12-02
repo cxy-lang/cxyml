@@ -1,7 +1,7 @@
 package cxyml
 
 // Core view infrastructure — ViewBase, View, CxymlOutputStream, and htmlEscape utility
-export { ViewBase, View, CxymlOutputStream, htmlEscape } from "./src/view.cxy"
+export { ViewBase, View, CxymlOutputStream, htmlEscape, Quote } from "./src/view.cxy"
 
 // HTML element classes
 export {

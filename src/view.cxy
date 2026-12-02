@@ -56,6 +56,21 @@ pub func htmlEscape[T](os: &OutputStream, input: &const T): void {
     }
 }
 
+struct _Quote[T] {
+    _value: &const T
+    func `init`(value: &const T) {
+        _value = value
+    }
+
+    const func `str`(os: &OutputStream) {
+        os << '"'
+           << _value
+           << '"'
+    }
+}
+
+pub func Quote[T](value: &const T) => _Quote[T](value)
+
 // ============================================================================
 // CxymlOutputStream — streaming HTML encoder
 // ============================================================================
@@ -124,15 +139,34 @@ macro cxymlOutputStream(OS) = (module.CxymlOutputStream(OS!))
 //   - Structs with operator `!!` and `str(os: &OutputStream)`
 //   - Strings (String, strview, raw string)
 //   - Optionals and pointers (rendered only when present / non-null)
-pub func renderAttribute[T](os: &OutputStream, val: &const T): void {
+pub func renderAttribute[T](os: &OutputStream, xmlStream: &OutputStream, val: &const T): void {
     #if T.isOptional {
         if val {
-            renderAttribute(os, *val)
+            renderAttribute(os, xmlStream, *val)
         }
     }
     else #if T.isPointer {
         if val != null {
-            renderAttribute(os, *val)
+            renderAttribute(os, xmlStream, *val)
+        }
+    }
+    else #if (has_member!(#T, "name", #const func(_: &OutputStream) -> void) &&
+              has_member!(#T, "value", #const func(_: &OutputStream) -> void)) {
+        #if (has_member!(#T, "op__truthy", #const func() -> bool)) {
+            if val {
+                os << " "
+                val.name(os)
+                os << "=\""
+                val.value(xmlStream)
+                os << "\""
+            }
+        }
+        else {
+            os << " "
+            val.name(os)
+            os << "=\""
+            val.value(xmlStream)
+            os << "\""
         }
     }
     else #if T.isString {
@@ -179,8 +213,8 @@ pub func renderAttribute[T](os: &OutputStream, val: &const T): void {
     }
 }
 
-// Global macro — delegates to module.renderAttribute
-macro cxymlRenderAttribute(OS, ARGS) = (module.renderAttribute(OS!, ARGS!))
+// Global macro — delegates to module.renderAttribute passing both os and xmlStream
+macro cxymlRenderAttribute(OS, XMLSTREAM, ARGS) = (module.renderAttribute(OS!, XMLSTREAM!, ARGS!))
 
 // ============================================================================
 // ViewBase — attribute management and render contract
@@ -512,30 +546,53 @@ struct TestFalsyAttr {
 
 test "renderAttribute struct with truthy operator" {
     var out = String()
-    renderAttribute(&out, TestCustomAttr())
+    var xmlStream = CxymlOutputStream(&out)
+    renderAttribute(&out, &xmlStream, TestCustomAttr())
     ok!(out == " name=\"value\"")
 }
 
 test "renderAttribute struct with falsy operator" {
     var out = String()
-    renderAttribute(&out, TestFalsyAttr())
+    var xmlStream = CxymlOutputStream(&out)
+    renderAttribute(&out, &xmlStream, TestFalsyAttr())
     ok!(out == "")
 }
 
 test "renderAttribute string literal" {
     var out = String()
-    renderAttribute(&out, "disabled")
+    var xmlStream = CxymlOutputStream(&out)
+    renderAttribute(&out, &xmlStream, "disabled")
     ok!(out == " disabled")
 }
 
 test "renderAttribute optional string" {
     var out = String()
+    var xmlStream = CxymlOutputStream(&out)
     var present: String? = "checked".S
-    renderAttribute(&out, present)
+    renderAttribute(&out, &xmlStream, present)
     ok!(out == " checked")
 
     var absent: String? = null
     var out2 = String()
-    renderAttribute(&out2, absent)
+    var xmlStream2 = CxymlOutputStream(&out2)
+    renderAttribute(&out2, &xmlStream2, absent)
     ok!(out2 == "")
+}
+
+struct TestHxAttr {
+    func `init`() {}
+    const func `!!`() => true
+    const func name(os: &OutputStream) {
+        os << "hx-vals"
+    }
+    const func value(os: &OutputStream) {
+        os << "{\"key\": \"val & <more>\"}"
+    }
+}
+
+test "renderAttribute name and value with escaping" {
+    var raw = String()
+    var xmlStream = CxymlOutputStream(&raw)
+    renderAttribute(&raw, &xmlStream, TestHxAttr())
+    ok!(raw == " hx-vals=\"{&quot;key&quot;: &quot;val &amp; &lt;more&gt;&quot;}\"")
 }

@@ -1,28 +1,44 @@
 import plugin "cxyml" as cxyml
 import { View } from "../src/view.cxy"
 
-struct HxPost {
-    func `init`() {}
+struct HxVals {
+    - _json: String
+
+    func `init`(json: String) {
+        _json = &&json
+    }
+
     const func `!!`(): bool => true
-    const func `str`(os: &OutputStream): void {
-        os << "hx-post=\"/api/create\" hx-target=\"#content\""
+
+    const func name(os: &OutputStream): void {
+        os << "hx-vals"
+    }
+
+    const func value(os: &OutputStream): void {
+        // Special characters (quotes, ampersands) will be safely escaped by xmlStream
+        os << _json
     }
 }
 
 class CustomAttrDemo: View {
     - _disabled: bool
     - _extra: String
+    - _vals: HxVals
 
-    func `init`(disabled: bool, extra: String = null) {
+    func `init`(disabled: bool,
+                extra: String = null,
+                vals: HxVals = HxVals("{\"q\": \"1 & 2\", \"msg\": \"hello \\\"world\\\"\"}".S))
+    {
         _disabled = disabled
         _extra = &&extra
+        _vals = vals
     }
 
     @override
     func render(os: &OutputStream): void {
         cxyml::render("""
             <div class="container">
-                <button class="btn" {{ HxPost() }} {{ _disabled ? "disabled" : null }}>
+                <button class="btn" {{ _vals }} {{ _disabled ? "disabled" : null }}>
                     Save
                 </button>
                 <section class="box" {{ _extra }}>
@@ -34,7 +50,7 @@ class CustomAttrDemo: View {
 }
 
 func main(): i32 {
-    println("--- Enabled Button with Extra Attrs ---")
+    println("--- Enabled Button with HxVals and Extra Attrs ---")
     var v1 = CustomAttrDemo(false, "data-active=\"true\" role=\"region\"".S)
     v1.render(&stdout)
     println()
