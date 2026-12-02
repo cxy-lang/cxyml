@@ -249,7 +249,30 @@ static bool generateOpenTag(CodegenCtx      *cg,
          attr;
          attr = attr->next)
     {
-        if (attr->interpExpr != NULL) {
+        if (attr->name == NULL) {
+            // Custom dynamic attribute: {{ expr }}
+            // Flush static buffer accumulated so far (e.g. "<div class=\"btn\"")
+            flushStatic(cg, stmts);
+
+            AstNode *expr = cxyParseExpression(cg->ctx,
+                                               attr->interpExpr,
+                                               strlen(attr->interpExpr),
+                                               &attr->valueLoc);
+            if (expr == NULL)
+                return false;
+
+            // Emit: cxymlRenderAttribute(os, expr)
+            AstNode *renderAttrFn = makeIdentifier(cg->ctx->pool, &attr->valueLoc,
+                                                   makeString(cg->ctx->strings,
+                                                              "cxymlRenderAttribute"),
+                                                   0, NULL, NULL);
+            AstNode *osArg = deepCloneAstNode(cg->ctx->pool, cg->osRef);
+            osArg->next = expr;
+            AstNode *call = makeMacroCallAstNode(cg->ctx->pool, &attr->valueLoc, flgNone,
+                                                 renderAttrFn, osArg, NULL);
+            insertAstNode(stmts, makeExprStmt(cg->ctx->pool, &attr->valueLoc, flgNone, call, NULL, NULL));
+        }
+        else if (attr->interpExpr != NULL) {
             // Dynamic attribute value:
             //   fold " name=\"", flush, emit escaped expr, fold "\""
             const char *prefix = makeStringf(cg->ctx->strings,
@@ -286,24 +309,35 @@ static bool generateOpenTag(CodegenCtx      *cg,
 }
 
 // ============================================================================
-// Action hook call:  actionFn("tag")
+// Action hook call:  this.action("actionId", "tag")
 // ============================================================================
 
 static AstNode *makeActionCall(CodegenCtx    *cg,
                                const FileLoc *loc,
-                               const char    *actionFn,
+                               const char    *actionId,
                                const char    *tag)
 {
     MemPool *pool    = cg->ctx->pool;
     StrPool *strings = cg->ctx->strings;
 
-    AstNode *callee = makePath(pool, loc,
-                               makeString(strings, actionFn),
-                               flgNone, NULL);
-    AstNode *arg    = makeStringLiteral(pool, loc,
-                                        makeString(strings, tag),
-                                        NULL, NULL);
-    AstNode *call   = makeCallExpr(pool, loc, callee, arg, flgNone, NULL, NULL);
+    AstNode *thisPath       = makePath(pool, loc,
+                                       makeString(strings, "this"),
+                                       flgNone, NULL);
+    AstNode *actionIdent    = makeIdentifier(pool, loc,
+                                             makeString(strings, "action"),
+                                             0, NULL, NULL);
+    AstNode *memberExpr     = makeMemberExpr(pool, loc, flgNone,
+                                             thisPath, actionIdent, NULL, NULL);
+
+    AstNode *idArg          = makeStringLiteral(pool, loc,
+                                                makeString(strings, actionId),
+                                                NULL, NULL);
+    AstNode *tagArg         = makeStringLiteral(pool, loc,
+                                                makeString(strings, tag),
+                                                NULL, NULL);
+    idArg->next             = tagArg;
+
+    AstNode *call           = makeCallExpr(pool, loc, memberExpr, idArg, flgNone, NULL, NULL);
     return makeExprStmt(pool, loc, flgNone, call, NULL, NULL);
 }
 
@@ -316,10 +350,10 @@ static bool generateBuiltin(CodegenCtx      *cg,
                              const CxymlNode *node,
                              AstNodeList     *stmts)
 {
-    if (node->element.actionFn != NULL) {
+    if (node->element.actionId != NULL) {
         flushStatic(cg, stmts);
         insertAstNode(stmts, makeActionCall(cg, &node->loc,
-                                            node->element.actionFn,
+                                            node->element.actionId,
                                             node->element.tag));
     }
 
@@ -365,10 +399,10 @@ static bool generateComponent(CodegenCtx      *cg,
     StrPool       *strings = cg->ctx->strings;
     const FileLoc *loc     = &node->loc;
 
-    if (node->element.actionFn != NULL) {
+    if (node->element.actionId != NULL) {
         flushStatic(cg, stmts);
         insertAstNode(stmts, makeActionCall(cg, loc,
-                                            node->element.actionFn,
+                                            node->element.actionId,
                                             node->element.tag));
     }
 
@@ -377,6 +411,9 @@ static bool generateComponent(CodegenCtx      *cg,
 
     for (const CxymlAttr *attr = node->element.attrs; attr; attr = attr->next) {
         AstNode *argExpr = NULL;
+
+        if (attr->name == NULL)
+            continue; // skip unnamed custom attribute expressions for constructor args
 
         if (attr->interpExpr != NULL) {
             argExpr = cxyParseExpression(cg->ctx,

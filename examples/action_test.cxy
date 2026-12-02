@@ -1,50 +1,48 @@
 import plugin "cxyml" as cxyml
 import { View } from "../src/view.cxy"
 
-// Global/free action function
-func globalAction(tag: string): void {
-    println("GLOBAL ACTION: ", tag)
-}
-
-// Component using a member action method
-class MemberDemo: View {
+class MyCustomView: View {
     func `init`() {}
 
-    func memberAction(tag: string): void {
-        println("MEMBER ACTION: ", tag)
+    @override
+    func action(id: strview, tag: strview): void {
+        println("ACTION DISPATCHED -> id: '", id, "', tag: '", tag, "'")
     }
 
     @override
     func render(os: &OutputStream): void {
         cxyml::render("""
-            <div class="member">
-                <@memberAction:ui-element attr="Hello" />
+            <div class="card">
+                <@action:ui-element attr="Hello" />
+                <@track:button class="btn">Submit</@track:button>
             </div>
         """)
     }
 }
 
-// Component using global action function
-class GlobalDemo: View {
+// A view that does NOT override action() — compiles and runs cleanly with no-op default!
+class DefaultView: View {
     func `init`() {}
 
     @override
     func render(os: &OutputStream): void {
         cxyml::render("""
-            <div class="global">
-                <@globalAction:button class="btn">Click</@globalAction:button>
+            <div class="default">
+                <@action:ui-element attr="Test" />
             </div>
         """)
     }
 }
 
 func main(): i32 {
-    var m = MemberDemo()
-    m.render(&stdout)
+    println("--- Testing Overridden Action Hook ---")
+    var v1 = MyCustomView()
+    v1.render(&stdout)
     println()
 
-    var g = GlobalDemo()
-    g.render(&stdout)
+    println("--- Testing Default No-Op Action Hook ---")
+    var v2 = DefaultView()
+    v2.render(&stdout)
     println()
     return 0
 }

@@ -252,6 +252,43 @@ static void test_parse_multiple_attributes(void)
     teardownParser();
 }
 
+static void test_parse_custom_attribute_expr(void)
+{
+    setupParser();
+    CxymlNode *tree = parse("<div {{ CustomAttr() }}></div>");
+    ASSERT_NOT_NULL(tree);
+    CxymlAttr *attr = firstAttr(tree);
+    ASSERT_NOT_NULL(attr);
+    ASSERT_NULL(attr->name);
+    ASSERT_STR_EQ(attr->interpExpr, " CustomAttr() ");
+    ASSERT_NO_ERRORS();
+    teardownParser();
+}
+
+static void test_parse_mixed_custom_and_static_attrs(void)
+{
+    setupParser();
+    CxymlNode *tree = parse("<button class=\"btn\" {{ myAttr }} disabled></button>");
+    ASSERT_NOT_NULL(tree);
+
+    CxymlAttr *a1 = firstAttr(tree);
+    ASSERT_NOT_NULL(a1);
+    ASSERT_STR_EQ(a1->name, "class");
+
+    CxymlAttr *a2 = a1->next;
+    ASSERT_NOT_NULL(a2);
+    ASSERT_NULL(a2->name);
+    ASSERT_STR_EQ(a2->interpExpr, " myAttr ");
+
+    CxymlAttr *a3 = a2->next;
+    ASSERT_NOT_NULL(a3);
+    ASSERT_STR_EQ(a3->name, "disabled");
+    ASSERT_NULL(a3->next);
+
+    ASSERT_NO_ERRORS();
+    teardownParser();
+}
+
 // ============================================================================
 // Parser - text children
 // ============================================================================
@@ -598,8 +635,8 @@ static void test_parse_action_builtin(void)
     ASSERT_NOT_NULL(tree);
     ASSERT_EQ(cxymlNodeKind(tree), CXYML_NODE_ELEMENT);
     ASSERT_STR_EQ(tree->element.tag, "ui-element");
-    ASSERT_NOT_NULL(tree->element.actionFn);
-    ASSERT_STR_EQ(tree->element.actionFn, "action");
+    ASSERT_NOT_NULL(tree->element.actionId);
+    ASSERT_STR_EQ(tree->element.actionId, "action");
     ASSERT_FALSE(tree->element.isComponent);
     ASSERT_TRUE(tree->element.selfClosing);
     ASSERT_NOT_NULL(tree->element.attrs);
@@ -616,8 +653,8 @@ static void test_parse_action_with_children(void)
     ASSERT_NOT_NULL(tree);
     ASSERT_EQ(cxymlNodeKind(tree), CXYML_NODE_ELEMENT);
     ASSERT_STR_EQ(tree->element.tag, "div");
-    ASSERT_NOT_NULL(tree->element.actionFn);
-    ASSERT_STR_EQ(tree->element.actionFn, "log");
+    ASSERT_NOT_NULL(tree->element.actionId);
+    ASSERT_STR_EQ(tree->element.actionId, "log");
 
     CxymlNode *child = firstChild(tree);
     ASSERT_NOT_NULL(child);
@@ -633,8 +670,8 @@ static void test_parse_action_component(void)
     ASSERT_NOT_NULL(tree);
     ASSERT_EQ(cxymlNodeKind(tree), CXYML_NODE_ELEMENT);
     ASSERT_STR_EQ(tree->element.tag, "Card");
-    ASSERT_NOT_NULL(tree->element.actionFn);
-    ASSERT_STR_EQ(tree->element.actionFn, "track");
+    ASSERT_NOT_NULL(tree->element.actionId);
+    ASSERT_STR_EQ(tree->element.actionId, "track");
     ASSERT_TRUE(tree->element.isComponent);
     ASSERT_NO_ERRORS();
     teardownParser();
@@ -1132,6 +1169,8 @@ void run_parser_tests(Log *log)
     RUN_TEST(test_parse_interpolated_attribute);
     RUN_TEST(test_parse_boolean_flag_attribute);
     RUN_TEST(test_parse_multiple_attributes);
+    RUN_TEST(test_parse_custom_attribute_expr);
+    RUN_TEST(test_parse_mixed_custom_and_static_attrs);
 
     SUITE("Parser - text children");
     RUN_TEST(test_parse_text_child);

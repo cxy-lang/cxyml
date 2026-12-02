@@ -150,9 +150,19 @@ static const char *normaliseText(CxymlParser *p,
 // Attribute parsing
 // ============================================================================
 
-//  attr  ::= IDENT ('=' (STRING | interp))?
+//  attr  ::= IDENT ('=' (STRING | interp))?  |  interp
 static CxymlAttr *parseAttr(CxymlParser *p)
 {
+    // Custom dynamic attribute: {{ expr }} without a name
+    if (parserCheck(p, CXYML_TOK_INTERP_EXPR)) {
+        CxymlToken exprTok = parserNext(p);
+        CxymlAttr *attr    = callocFromMemPool(p->pool, 1, sizeof(CxymlAttr));
+        attr->name         = NULL; // signals custom attribute expression
+        attr->interpExpr   = internToken(p, &exprTok);
+        attr->valueLoc     = exprTok.loc;
+        return attr;
+    }
+
     CxymlToken nameTok;
     if (!parserExpect(p, CXYML_TOK_IDENT, &nameTok))
         return NULL;
@@ -294,21 +304,21 @@ static CxymlNode *parseElement(CxymlParser *p)
     if (strcmp(rawTag, "@insert") == 0)
         return parseInsertDirective(p, openTok);
 
-    const char *actionFn = NULL;
+    const char *actionId = NULL;
     const char *tag      = rawTag;
 
     // Check for @action:tag syntax
     if (rawTag[0] == '@') {
         const char *colon = strchr(rawTag, ':');
         if (colon != NULL && colon > rawTag + 1 && *(colon + 1) != '\0') {
-            actionFn = makeStringSized(p->strings, rawTag + 1, (u32)(colon - (rawTag + 1)));
+            actionId = makeStringSized(p->strings, rawTag + 1, (u32)(colon - (rawTag + 1)));
             tag      = makeString(p->strings, colon + 1);
         }
     }
 
     CxymlNode *node              = allocNode(p, CXYML_NODE_ELEMENT, openTok.loc);
     node->element.tag            = tag;
-    node->element.actionFn       = actionFn;
+    node->element.actionId       = actionId;
     node->element.isComponent    = (tag[0] >= 'A' && tag[0] <= 'Z');
 
     // Parse attributes

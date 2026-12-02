@@ -812,14 +812,22 @@ static void test_codegen_action_builtin(void)
     // 2 statements: action("ui-element") and os << "<ui-element attr=\"Hello\" />"
     ASSERT_EQ(countStmts(stmts), 2);
 
-    // First statement is the action call
+    // First statement is the action call: this.action("action", "ui-element")
     const AstNode *stmt0 = nthStmt(stmts, 0);
     ASSERT_TRUE(nodeIs(stmt0, ExprStmt));
     const AstNode *call0 = stmt0->exprStmt.expr;
     ASSERT_TRUE(nodeIs(call0, CallExpr));
-    ASSERT_TRUE(nodeIs(call0->callExpr.callee, Path));
-    ASSERT_STR_EQ(call0->callExpr.callee->path.elements->pathElement.name, "action");
-    ASSERT_STR_EQ(call0->callExpr.args->stringLiteral.value, "ui-element");
+    ASSERT_TRUE(nodeIs(call0->callExpr.callee, MemberExpr));
+    ASSERT_STR_EQ(call0->callExpr.callee->memberExpr.member->ident.value, "action");
+    ASSERT_TRUE(nodeIs(call0->callExpr.callee->memberExpr.target, Path));
+    ASSERT_STR_EQ(call0->callExpr.callee->memberExpr.target->path.elements->pathElement.name, "this");
+
+    const AstNode *arg0 = call0->callExpr.args;
+    ASSERT_NOT_NULL(arg0);
+    ASSERT_STR_EQ(arg0->stringLiteral.value, "action");
+    const AstNode *arg1 = arg0->next;
+    ASSERT_NOT_NULL(arg1);
+    ASSERT_STR_EQ(arg1->stringLiteral.value, "ui-element");
 
     // Second statement is the element stream write
     const AstNode *stmt1 = nthStmt(stmts, 1);
@@ -842,9 +850,17 @@ static void test_codegen_action_component(void)
     ASSERT_TRUE(nodeIs(stmt0, ExprStmt));
     const AstNode *call0 = stmt0->exprStmt.expr;
     ASSERT_TRUE(nodeIs(call0, CallExpr));
-    ASSERT_TRUE(nodeIs(call0->callExpr.callee, Path));
-    ASSERT_STR_EQ(call0->callExpr.callee->path.elements->pathElement.name, "track");
-    ASSERT_STR_EQ(call0->callExpr.args->stringLiteral.value, "MyComp");
+    ASSERT_TRUE(nodeIs(call0->callExpr.callee, MemberExpr));
+    ASSERT_STR_EQ(call0->callExpr.callee->memberExpr.member->ident.value, "action");
+    ASSERT_TRUE(nodeIs(call0->callExpr.callee->memberExpr.target, Path));
+    ASSERT_STR_EQ(call0->callExpr.callee->memberExpr.target->path.elements->pathElement.name, "this");
+
+    const AstNode *arg0 = call0->callExpr.args;
+    ASSERT_NOT_NULL(arg0);
+    ASSERT_STR_EQ(arg0->stringLiteral.value, "track");
+    const AstNode *arg1 = arg0->next;
+    ASSERT_NOT_NULL(arg1);
+    ASSERT_STR_EQ(arg1->stringLiteral.value, "MyComp");
 
     const AstNode *stmt1 = nthStmt(stmts, 1);
     ASSERT_TRUE(nodeIs(stmt1, BlockStmt));

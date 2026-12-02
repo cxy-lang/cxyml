@@ -1,0 +1,47 @@
+import plugin "cxyml" as cxyml
+import { View } from "../src/view.cxy"
+
+struct HxPost {
+    func `init`() {}
+    const func `!!`(): bool => true
+    const func `str`(os: &OutputStream): void {
+        os << "hx-post=\"/api/create\" hx-target=\"#content\""
+    }
+}
+
+class CustomAttrDemo: View {
+    - _disabled: bool
+    - _extra: String
+
+    func `init`(disabled: bool, extra: String = null) {
+        _disabled = disabled
+        _extra = &&extra
+    }
+
+    @override
+    func render(os: &OutputStream): void {
+        cxyml::render("""
+            <div class="container">
+                <button class="btn" {{ HxPost() }} {{ _disabled ? "disabled" : null }}>
+                    Save
+                </button>
+                <section class="box" {{ _extra }}>
+                    <p>Body</p>
+                </section>
+            </div>
+        """)
+    }
+}
+
+func main(): i32 {
+    println("--- Enabled Button with Extra Attrs ---")
+    var v1 = CustomAttrDemo(false, "data-active=\"true\" role=\"region\"".S)
+    v1.render(&stdout)
+    println()
+
+    println("--- Disabled Button without Extra Attrs ---")
+    var v2 = CustomAttrDemo(true)
+    v2.render(&stdout)
+    println()
+    return 0
+}

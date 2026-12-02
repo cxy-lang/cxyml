@@ -207,7 +207,7 @@ typedef union CxymlNode {
             // CXYML_NODE_ELEMENT
             struct {
                 const char       *tag;         // interned tag name (e.g. "ui-element")
-                const char       *actionFn;    // action hook function name (e.g. "action"), or NULL
+                const char       *actionId;    // action hook id (e.g. "action", "log"), or NULL
                 bool              selfClosing;
                 bool              isComponent; // true when tag[0] is uppercase
                 CxymlAttr        *attrs;

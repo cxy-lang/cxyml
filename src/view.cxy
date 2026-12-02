@@ -115,6 +115,74 @@ pub class CxymlOutputStream : OutputStream {
 macro cxymlOutputStream(OS) = (module.CxymlOutputStream(OS!))
 
 // ============================================================================
+// Custom attribute rendering
+// ============================================================================
+
+// Renders dynamic custom attributes inside an opening tag:
+//   <div {{ CustomAttribute() }} {{ isChecked ? "checked" : null }}>
+// Supports:
+//   - Structs with operator `!!` and `str(os: &OutputStream)`
+//   - Strings (String, strview, raw string)
+//   - Optionals and pointers (rendered only when present / non-null)
+pub func renderAttribute[T](os: &OutputStream, val: &const T): void {
+    #if T.isOptional {
+        if val {
+            renderAttribute(os, *val)
+        }
+    }
+    else #if T.isPointer {
+        if val != null {
+            renderAttribute(os, *val)
+        }
+    }
+    else #if T.isString {
+        #if T.isClass {
+            if val != null && !val.empty() {
+                os << " " << val
+            }
+        }
+        else #if T.isStruct {
+            if !val.empty() {
+                os << " " << val
+            }
+        }
+        else {
+            if val != null && strlen(val) > 0 {
+                os << " " << val
+            }
+        }
+    }
+    else #if T.isStruct {
+        #if (has_member!(#T, "op__truthy", #const func() -> bool)) {
+            if val {
+                os << " " << val
+            }
+        }
+        else {
+            os << " " << val
+        }
+    }
+    else #if T.isClass {
+        if val != null {
+            #if (has_member!(#T, "op__truthy", #const func() -> bool)) {
+                if val {
+                    os << " " << val
+                }
+            }
+            else {
+                os << " " << val
+            }
+        }
+    }
+    else {
+        error!("cxyml: unsupported custom attribute type {t}", #T)
+    }
+}
+
+// Global macro — delegates to module.renderAttribute
+macro cxymlRenderAttribute(OS, ARGS) = (module.renderAttribute(OS!, ARGS!))
+
+// ============================================================================
 // ViewBase — attribute management and render contract
 // ============================================================================
 
@@ -132,20 +200,23 @@ pub class ViewBase {
     @inline
     const func parent() => _parent
 
+    // Action hook
+    virtual func action(@unused id: strview, @unused tag: strview): void {}
+
     // A cached reference to the genesis (root) view.
     @inline
     func rootParent() {
-        if _rootParent != null {
+        if _rootParent {
             return _rootParent
         }
-        if _parent == null {
+        if !_parent {
             return null
         }
 
         var p = _parent
         while p {
             var next = (*p)._parent
-            if next == null {
+            if !next {
                 _rootParent = p
                 return p
             }
@@ -264,8 +335,6 @@ pub class View: ViewBase {
             _children.clear()
         }
     }
-
-    // Rendering
 
     @override
     virtual func render(os: &OutputStream): void {
@@ -423,4 +492,50 @@ test "CxymlOutputStream numbers and booleans" {
     var stream = CxymlOutputStream(&out)
     stream << 42 << " < " << 100 << " is " << true
     ok!(out == "42 &lt; 100 is true")
+}
+
+struct TestCustomAttr {
+    func `init`() {}
+    const func `!!`() => true
+    const func `str`(os: &OutputStream) {
+        os << "name=\"value\""
+    }
+}
+
+struct TestFalsyAttr {
+    func `init`() {}
+    const func `!!`() => false
+    const func `str`(os: &OutputStream) {
+        os << "should-not-appear"
+    }
+}
+
+test "renderAttribute struct with truthy operator" {
+    var out = String()
+    renderAttribute(&out, TestCustomAttr())
+    ok!(out == " name=\"value\"")
+}
+
+test "renderAttribute struct with falsy operator" {
+    var out = String()
+    renderAttribute(&out, TestFalsyAttr())
+    ok!(out == "")
+}
+
+test "renderAttribute string literal" {
+    var out = String()
+    renderAttribute(&out, "disabled")
+    ok!(out == " disabled")
+}
+
+test "renderAttribute optional string" {
+    var out = String()
+    var present: String? = "checked".S
+    renderAttribute(&out, present)
+    ok!(out == " checked")
+
+    var absent: String? = null
+    var out2 = String()
+    renderAttribute(&out2, absent)
+    ok!(out2 == "")
 }
