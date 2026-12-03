@@ -72,6 +72,18 @@ struct _Quote[T] {
 pub func Quote[T](value: &const T) => _Quote[T](value)
 
 // ============================================================================
+// when — conditional attribute / value helper
+// ============================================================================
+
+// Returns `value` if `cond` is true, or `null` if false.
+// Ideal for conditional attributes: <div {{ when(cond, "enabled") }} />
+pub func when[T](cond: bool, value: T): T? {
+    if (cond)
+        return &&value
+    return null
+}
+
+// ============================================================================
 // CxymlOutputStream — streaming HTML encoder
 // ============================================================================
 
@@ -422,6 +434,39 @@ pub class View: ViewBase {
     const func parent() => _parent
 }
 
+struct _HxNotEmpty[T] {
+    _name: string
+    _value: &const T
+    @comptime {
+        require!(T.isString, "T must be a string")
+    }
+
+    func `init`(name: string, value: &const T) {
+        _name = name
+        _value = value
+    }
+
+    const func `!!`() {
+        #if T.isClass {
+            return _value != null && !_value.empty()
+        } else #if T.isStruct {
+            return !_value.empty()
+        } else {
+            return !strview(_value).empty()
+        }
+    }
+
+    const func name(os: &OutputStream) {
+        os << _name
+    }
+
+    const func value(os: &OutputStream) {
+        os << _value
+    }
+}
+
+pub func HxNotEmpty[T](name: string, value: &const T) => _HxNotEmpty[T](name, value)
+
 // ============================================================================
 // Tests
 // ============================================================================
@@ -595,4 +640,38 @@ test "renderAttribute name and value with escaping" {
     var xmlStream = CxymlOutputStream(&raw)
     renderAttribute(&raw, &xmlStream, TestHxAttr())
     ok!(raw == " hx-vals=\"{&quot;key&quot;: &quot;val &amp; &lt;more&gt;&quot;}\"")
+}
+
+test "HxNotEmpty rendering test" {
+    var raw = String()
+    var value = "Hello < >".S
+    var xmlStream = CxymlOutputStream(&raw)
+    renderAttribute(&raw, &xmlStream, HxNotEmpty("hello", &value))
+    ok!(raw == " hello=\"Hello &lt; &gt;\"")
+}
+
+test "when helper true condition" {
+    var raw = String()
+    var xmlStream = CxymlOutputStream(&raw)
+    renderAttribute(&raw, &xmlStream, when(true, "enabled"))
+    ok!(raw == " enabled")
+}
+
+test "when helper false condition" {
+    var raw = String()
+    var xmlStream = CxymlOutputStream(&raw)
+    renderAttribute(&raw, &xmlStream, when(false, "enabled"))
+    ok!(raw == "")
+}
+
+test "when helper with String" {
+    var raw = String()
+    var xmlStream = CxymlOutputStream(&raw)
+    renderAttribute(&raw, &xmlStream, when(true, "data-active=\"true\"".S))
+    ok!(raw == " data-active=\"true\"")
+
+    var raw2 = String()
+    var xmlStream2 = CxymlOutputStream(&raw2)
+    renderAttribute(&raw2, &xmlStream2, when(false, "data-active=\"true\"".S))
+    ok!(raw2 == "")
 }
