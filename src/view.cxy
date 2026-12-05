@@ -220,6 +220,12 @@ pub func renderAttribute[T](os: &OutputStream, xmlStream: &OutputStream, val: &c
             }
         }
     }
+    else #if T.isTuple && T.membersCount == 2 {
+        os << " " << val.0
+        os << "=\""
+        xmlStream << val.1
+        os << "\""
+    }
     else {
         error!("cxyml: unsupported custom attribute type {t}", #T)
     }
@@ -674,4 +680,11 @@ test "when helper with String" {
     var xmlStream2 = CxymlOutputStream(&raw2)
     renderAttribute(&raw2, &xmlStream2, when(false, "data-active=\"true\"".S))
     ok!(raw2 == "")
+}
+
+test "renderAttribute 2-tuple (name, value)" {
+    var raw = String()
+    var xmlStream = CxymlOutputStream(&raw)
+    renderAttribute(&raw, &xmlStream, ("data-id", "123 & <456>"))
+    ok!(raw == " data-id=\"123 &amp; &lt;456&gt;\"")
 }
