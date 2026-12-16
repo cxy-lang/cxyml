@@ -51,7 +51,10 @@ class CustomAttrDemo: View {
 
 func main(): i32 {
     println("--- Enabled Button with HxVals and Extra Attrs ---")
-    var v1 = CustomAttrDemo(false, "data-active=\"true\" role=\"region\"".S)
+    // A string in a bare {{ }} is one or more flag names; characters that cannot
+    // be in a name ('=', quotes, '<', ...) are dropped. Use a (name, value) tuple
+    // or a name()/value() struct for an attribute with a value.
+    var v1 = CustomAttrDemo(false, "data-active hidden".S)
     v1.render(&stdout)
     println()
 

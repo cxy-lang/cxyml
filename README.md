@@ -37,13 +37,10 @@ func main(): i32 {
 }
 ```
 
-Output:
+Output (static whitespace is folded, so the markup comes out on one line):
 
 ```html
-<div class="card">
-    <h1>Hello, Alice!</h1>
-    <p>Welcome to cxyml.</p>
-</div>
+<div class="card"><h1>Hello, Alice!</h1><p>Welcome to cxyml.</p></div>
 ```
 
 ## Installation
@@ -65,16 +62,37 @@ import plugin "cxyml" as cxyml
 import { View, ViewBase, htmlEscape } from "@cxyml"
 ```
 
+## Calling `cxyml::render`
+
+| Form | Writes to |
+|------|-----------|
+| `cxyml::render("markup")` | `os`, the `render(os)` parameter in scope |
+| `cxyml::render("file.cxyml")` | `os`; the file is read at compile time, relative to the calling source file |
+| `cxyml::render(stream, "markup")` | `stream`, which must be a plain variable or path (it is repeated in every write) |
+
+A string counts as a file path only when it ends in `.cxyml` and has no `<`, `{` or line break in it.
+
 ## Markup Syntax
 
 ### Interpolation
 
-Use `{{ expr }}` to embed any Cxy expression. Values are automatically HTML-escaped.
+Use `{{ expr }}` to embed any Cxy expression. Values written into text or an attribute value are HTML-escaped
+(`& < > " '`).
 
 ```cxyml
 <p>{{ _title }}</p>
 <span class="{{ _cssClass }}">{{ _count }}</span>
 ```
+
+Braces and `}}` inside string literals in the expression are fine: `{{ x == "}}" ? "a" : "b" }}`.
+
+HTML escaping is right for text and quoted attribute values only. It does **not** make a value safe in:
+
+- a URL attribute (`href`, `src`, `action`, ...): `javascript:` URLs pass. Check URLs yourself (ui-kit has `isSafeUrl`;
+  cxyml's `isSafeUrl(strview)` is used by the built-in element classes);
+- an `on*` event handler: the browser decodes the entities before running it, so cxyml refuses `onclick={{ x }}` (and
+  `{{ }}` inside a quoted `on*` value) at compile time;
+- `<script>` and `<style>`: their content is raw text, so `{{ }}` is not expanded there (see below).
 
 ### Conditionals
 
@@ -84,13 +102,15 @@ Use `{{ expr }}` to embed any Cxy expression. Values are automatically HTML-esca
 {{ /if }}
 ```
 
-`{{ else }}` is also supported:
+`{{ else if cond }}` and `{{ else }}` are also supported:
 
 ```cxyml
 {{ if _posts.empty() }}
     <div class="empty-state">
         <p>No posts yet. Check back soon!</p>
     </div>
+{{ else if _posts.size() == 1 }}
+    <p>One post.</p>
 {{ else }}
     <div class="post-grid">
         {{ for post in _posts }}
@@ -99,6 +119,9 @@ Use `{{ expr }}` to embed any Cxy expression. Values are automatically HTML-esca
     </div>
 {{ /if }}
 ```
+
+Directives belong in content, not inside a tag; `<div {{ if x }}hidden{{ /if }}>` is a compile error. Use an unnamed
+attribute instead: `<div {{ when(x, "hidden") }}>`.
 
 ### Loops
 
@@ -112,38 +135,55 @@ Use `{{ for x in collection }}` / `{{ /for }}` to iterate over any enumerable va
 
 ### Attribute Values
 
-Attributes accept three forms:
-
-**Interpolated expression** — any Cxy expression inside `{{ }}`:
-
-```cxyml
-<a href={{ f"/post/{_post.slug}" }}>Read more</a>
-<PostCard post={{ @copy post.0 }} />
-```
-
-**String literal** — a bare quoted string (no `{{ }}` needed):
+| Form | Written as |
+|------|------------|
+| `name="text"` | as written; a `"` inside (from `'...'` quoting) becomes `&quot;` |
+| `name="a {{ expr }} b"` | the text, with each `{{ expr }}` escaped |
+| `name={{ expr }}` | `name="..."`, the value escaped |
+| `name` | a flag attribute |
+| `{{ expr }}` (no name) | an unnamed attribute expression, see below |
 
 ```cxyml
-<Navbar brand="DevBlog" />
+<a href={{ f"/post/{_post.slug}" }} class="link {{ _extra }}">Read more</a>
 <input type="text" name="title" required />
 ```
 
-**Inline string** — same as interpolation but simpler for plain field values:
+### Unnamed attribute expressions and `when`
+
+`<div {{ expr }}>` writes attributes computed at run time (`renderAttribute` in src/view.cxy):
+
+| Value | Written |
+|-------|---------|
+| null optional or pointer | nothing |
+| a string | one or more flag names (`"disabled"`, `"open hidden"`); characters not valid in a name are dropped |
+| a `(name, value)` tuple | `name="value"`, name filtered, value escaped |
+| a struct/class with `name(os)` and `value(os)` | `name="value"`, name filtered, value escaped; skipped when its `!!` is false |
+| any other struct/class with `str(os)` | its `str` output, **raw**: such a writer must escape data itself |
+
+`when(cond, value)` gives `value` or null:
 
 ```cxyml
-<h1 class="{{ _cssClass }}">{{ _title }}</h1>
+<details {{ when(_open, "open") }} {{ when(!!_id, ("id", &_id)) }}>...</details>
 ```
 
-### Self-Closing Tags
+### Void and self-closing tags
 
-Void HTML elements and components with no children use `/>`:
+Void elements (`area base br col embed hr img input link meta param source track wbr`) never have children and are
+written as `<tag ... />`, with or without `/` in the markup. Any other element written `<div />` gets a real closing
+tag: `<div></div>`.
 
 ```cxyml
-<meta charset="UTF-8" />
+<meta charset="UTF-8">
 <link rel="stylesheet" href="/style.css" />
-<input type="email" name="email" placeholder="you@example.com" required />
+<input type="email" name="email" required>
 <Navbar brand="DevBlog" />
 ```
+
+### Whitespace
+
+Static text is folded: each run of whitespace becomes one space, and indentation at the start or end of an element is
+dropped. A space is kept between inline items on the same line, including before a directive
+(`Spent {{ if x }}$5{{ /if }}` renders `Spent $5`). Inside `<pre>` and `<textarea>` static text is kept exactly.
 
 ### HTML Entities
 
@@ -157,20 +197,24 @@ Standard HTML entities pass through untouched:
 
 ### Script and Style Blocks
 
-`<script>` and `<style>` block content is passed through as raw text — no escaping or interpolation occurs inside them:
+`<script>` and `<style>` content is raw text: it is copied as written up to the closing tag, with no tags,
+interpolation, escaping or whitespace folding inside.
 
 ```cxyml
 <script>
-    document.getElementById('my-form').addEventListener('submit', async function(e) {
-        e.preventDefault();
-        // plain JavaScript — not processed by cxyml
-    });
+    if (a < b) { document.body.dataset.ready = "{{ not interpolated }}"; }
 </script>
 ```
+
+### Errors
+
+Broken markup is a compile error: an unclosed element (`<div>hi`), a mismatched or stray closing tag, a directive
+left open (`'{{ if }}' is not closed: expected '{{ /if }}' before a closing tag`), and the component cases below.
 
 ### External Template Files
 
 Put your markup in a `.cxyml` file and reference it by path. The file is resolved at compile time — no runtime file I/O.
+Within one compiler run each file is read and parsed once.
 
 ```cxy
 @override
@@ -195,18 +239,35 @@ func render(os: &OutputStream): void {
 
 ### Components
 
-Use other `View` subclasses as tags directly in your markup. Uppercase tags are treated as components; attributes map to constructor arguments.
+Use other `View` subclasses as tags directly in your markup. Uppercase tags are treated as components: the tag becomes
+a constructor call, then `setParent(this)` and `render(os)`.
 
 ```cxyml
 <div class="layout">
     <Navbar brand={{ _brand }} />
     <section class="content">
         <PostCard title="Getting Started" href="/posts/getting-started" />
-        <PostCard title="Composing Components" href="/posts/composing" />
     </section>
     <Footer copyright={{ _year }} />
 </div>
 ```
+
+**Attributes are positional constructor arguments, in the order written; their names are ignored.**
+`<Icon name="menu" size={{16}} />` becomes `Icon("menu", 16)`, so reordering the attributes changes which parameter gets
+which value. ui-kit components take a single `props={{ ... }}` argument for this reason.
+
+A component cannot take children, flag attributes, unnamed `{{ }}` attributes, or `{{ }}` inside a quoted value: each is
+a compile error rather than being dropped. Pass content as a prop and write it with `<@insert>`.
+
+### Inserting a view: `<@insert>`
+
+`<@insert view={{ expr }} />` renders an existing view in place: `var v = expr; v.setParent(this); v.render(os)`.
+`view` is its only attribute. It may be written `<@insert view={{ v }}>` or `<@insert view={{ v }}></@insert>`.
+
+### Action hooks: `<@id:tag>`
+
+`<@record:div class="x">...</div>` calls `this.action("record", "div")` and then writes `<div class="x">...</div>`.
+`ViewBase.action` does nothing unless overridden.
 
 ## Built-in Elements
 
@@ -214,18 +275,20 @@ cxyml ships a set of ready-to-use element classes for building UI programmatical
 
 | Class | HTML tag | Notes |
 |-------|----------|-------|
-| `Text` | _(none)_ | Plain text node |
+| `Text` | _(none)_ | Text node, HTML-escaped |
 | `Div` | `<div>` | Block container |
 | `Span` | `<span>` | Inline container |
 | `P` | `<p>` | Paragraph |
 | `H1` `H2` `H3` | `<h1>` `<h2>` `<h3>` | Headings |
 | `A` | `<a>` | Link — takes `href` and text |
 | `Button` | `<button>` | Button with optional label |
-| `Input` | `<input>` | Self-closing, takes `type` |
+| `Input` | `<input>` | Void, takes `type` |
 | `Label` | `<label>` | Form label |
-| `Img` | `<img>` | Self-closing, takes `src` and `alt` |
+| `Img` | `<img>` | Void, takes `src` and `alt` |
 
-All elements extend `View` and support `setAttribute`, `addClass`, `setId`, `addChild`, and `render`.
+All elements extend `View` and support `setAttribute`, `addClass`, `setId`, `addChild`, and `render`. Rendering escapes
+text and attribute values, drops characters that are not valid in an attribute name, and leaves out a URL attribute
+(`href`, `src`, ...) whose value is not `http(s)`, `mailto`, `tel` or scheme-less.
 
 ```cxy
 import { Div, H1, P, A } from "@cxyml"
@@ -254,6 +317,8 @@ Base class for all renderable components.
 | `setClass(name)` | Set the `class` attribute |
 | `addClass(name)` | Append a class name |
 | `setId(id)` | Set the `id` attribute |
+| `setParent(view)` / `rootParent()` | Parent link and cached root |
+| `action(id, tag)` | Hook for `<@id:tag>` markup |
 | `render(os)` | Write HTML to an `OutputStream` |
 
 ### `View`
@@ -270,7 +335,8 @@ Extends `ViewBase` with child management and tag-based rendering.
 
 ### `htmlEscape`
 
-Utility function used internally by the plugin to safely embed dynamic values in HTML. Available for use in your own rendering code.
+Writes a value HTML-escaped to a stream. The plugin itself escapes through `CxymlOutputStream` (the `_xmlStream` it
+declares in each render); `htmlEscape` is for your own rendering code, such as a `str(os)` attribute writer.
 
 ```cxy
 import { htmlEscape } from "@cxyml"
@@ -281,5 +347,9 @@ htmlEscape(&stdout, userInput)
 ## Testing
 
 ```bash
-cxy package test
+cxy package run run-tests   # plugin unit tests (lexer, parser, codegen) in C
+cxy package install         # rebuilds the plugin after changing src/plugin
+cxy package test            # runtime tests and end-to-end render tests (tests/render)
 ```
+
+See docs/GUIDE.md for a task-oriented guide.

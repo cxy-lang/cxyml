@@ -17,6 +17,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <string.h>
 #include <time.h>
 
 #include <cxy/core/htable.h>
@@ -41,26 +42,64 @@ extern "C" {
 // portable.
 // ============================================================================
 
+// True for ASCII whitespace: space, \t, \n, \r, \f, \v.
 static inline bool isAsciiSpace(char c)
 {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
 }
 
+// True for an ASCII letter.
 static inline bool isAsciiAlpha(char c)
 {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 }
 
+// True for an ASCII letter or digit.
 static inline bool isAsciiAlnum(char c)
 {
     return isAsciiAlpha(c) || (c >= '0' && c <= '9');
 }
 
+// True when a and b are the same letter ignoring ASCII case (or the same byte).
 static inline bool isAsciiCaseEqual(char a, char b)
 {
     if (a >= 'A' && a <= 'Z') a += 32;
     if (b >= 'A' && b <= 'Z') b += 32;
     return a == b;
+}
+
+// ============================================================================
+// HTML element classes
+// ============================================================================
+
+// True when `tag` is an HTML void element (br, img, input, meta, ...).
+// A void element has no children and no closing tag: the parser ends it at
+// its '>' and codegen writes it as `<tag ... />`.
+static inline bool cxymlIsVoidTag(const char *tag)
+{
+    static const char *voidTags[] = {
+        "area", "base", "br", "col", "embed", "hr", "img", "input",
+        "link", "meta", "param", "source", "track", "wbr",
+    };
+    for (u32 i = 0; i < sizeof(voidTags) / sizeof(voidTags[0]); i++) {
+        if (strcmp(tag, voidTags[i]) == 0)
+            return true;
+    }
+    return false;
+}
+
+// True when `tag` is a raw-text element (script, style): its content is
+// copied verbatim, with no tags, interpolation or whitespace folding.
+static inline bool cxymlIsRawTextTag(const char *tag)
+{
+    return strcmp(tag, "script") == 0 || strcmp(tag, "style") == 0;
+}
+
+// True when `tag` keeps its whitespace (pre, textarea): static text inside
+// it is written as is, not trimmed or collapsed.
+static inline bool cxymlIsPreformattedTag(const char *tag)
+{
+    return strcmp(tag, "pre") == 0 || strcmp(tag, "textarea") == 0;
 }
 
 // ============================================================================
@@ -99,6 +138,7 @@ typedef enum {
     CXYML_TOK_IDENT,         // tag name or attribute name
     CXYML_TOK_STRING,        // "..." or '...'
     CXYML_TOK_TEXT,          // plain text content between tags
+    CXYML_TOK_RAW_TEXT,      // verbatim content of <script> / <style>
     CXYML_TOK_INTERP_OPEN,   // {{
     CXYML_TOK_INTERP_EXPR,   // raw expression captured between {{ and }}
     CXYML_TOK_INTERP_CLOSE,  // }}
@@ -271,6 +311,8 @@ typedef union CxymlNode {
 #define CXYML_TAG_IF       ((AstTag)0xC005)
 #define CXYML_TAG_INSERT   ((AstTag)0xC006)
 
+// Returns the kind of a parse-tree node, decoded from its CXYML_TAG_*
+// sentinel tag.
 static inline CxymlNodeKind cxymlNodeKind(const CxymlNode *n)
 {
     switch ((u32)n->tag) {
@@ -294,6 +336,7 @@ typedef struct {
     CxymlNode  *tree;    // first root node (siblings via ->next), from ctx->pool
 } CxymlCachedFile;
 
+// Hash-table equality for CxymlCachedFile entries: same (interned) path.
 static bool cxymlCacheCompare(const void *lhs, const void *rhs)
 {
     // Paths are interned so pointer equality is sufficient
@@ -306,7 +349,7 @@ static bool cxymlCacheCompare(const void *lhs, const void *rhs)
 // ============================================================================
 
 typedef struct {
-    CxymlLexer lexer;      // reusable markup lexer - reinitialised per render! call
+    CxymlLexer lexer;      // reusable markup lexer - reinitialised per cxyml::render call
     HashTable  fileCache;  // HashTable<CxymlCachedFile>, backed by ctx->pool
 } CxymlState;
 
@@ -338,6 +381,8 @@ CxymlToken cxymlLexerPeek(CxymlLexer *l);
 bool       cxymlLexerCheck(CxymlLexer *l, CxymlTokenType type);
 bool       cxymlLexerMatch(CxymlLexer *l, CxymlTokenType expected, CxymlToken *out);
 bool       cxymlLexerExpect(CxymlLexer *l, CxymlTokenType expected, CxymlToken *out);
+const char *cxymlTokenName(CxymlTokenType type);
+CxymlToken cxymlLexerRawText(CxymlLexer *l, const char *tag);
 
 // ============================================================================
 // Parser function declarations
@@ -352,9 +397,14 @@ CxymlNode *cxymlParse(CxymlLexer *lexer,
 // Codegen function declarations
 // ============================================================================
 
-// Generate a linked list of CXY AstNode statements from a parsed CxymlNode
-// tree.  osRef is an AstNode representing the OutputStream parameter that
-// receives the markup writes.  Returns NULL on error (error already logged).
+// Generates the Cxy statements that write a parsed tree.
+//
+// ctx   – plugin context (pools, log, expression parser)
+// tree  – first root node from cxymlParse
+// osRef – the stream expression (Identifier or Path); cloned into each write
+// Returns the first statement (siblings via ->next): a `_xmlStream`
+// declaration when there is dynamic content, then the writes.  Returns NULL
+// after an error (already logged).
 AstNode *cxymlGenerate(CxyPluginContext *ctx,
                        const CxymlNode *tree,
                        AstNode         *osRef);

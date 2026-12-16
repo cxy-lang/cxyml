@@ -23,6 +23,7 @@ dependencies: []
 
 tests:
   - file: "src/**/*.cxy"
+  - file: "tests/render/*.cxy"
 
 scripts:
   build-tests:

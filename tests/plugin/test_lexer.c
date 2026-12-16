@@ -906,6 +906,74 @@ static void test_ctrl_peek_and_match(void)
 // Test suite entry point (called from main.c)
 // ============================================================================
 
+// ============================================================================
+// Lexer - review fixes
+// ============================================================================
+
+// Braces and '}}' inside string literals do not end the interpolation.
+static void test_interp_braces_in_string(void)
+{
+    CxymlLexer l;
+    lexerFromStr(&l, "{{ x == \"{\" }}{{ \"}}\" }}");
+    CxymlToken t = cxymlLexerNext(&l);
+    ASSERT_EQ(t.type, CXYML_TOK_INTERP_EXPR);
+    ASSERT_STRN_EQ(t.start, t.len, " x == \"{\" ");
+    t = cxymlLexerNext(&l);
+    ASSERT_EQ(t.type, CXYML_TOK_INTERP_EXPR);
+    ASSERT_STRN_EQ(t.start, t.len, " \"}}\" ");
+    ASSERT_NO_ERRORS();
+}
+
+// A directive inside a tag is an error that names the directive.
+static void test_directive_inside_tag_is_error(void)
+{
+    CxymlLexer l;
+    lexerFromTagStr(&l, "{{ if x }}");
+    CxymlToken t = cxymlLexerNext(&l);
+    ASSERT_EQ(t.type, CXYML_TOK_ERROR);
+    ASSERT_EQ(l.mode, CXYML_MODE_TAG);
+    ASSERT_HAS_ERRORS();
+    ASSERT_ERROR_CONTAINS("'{{ if }}' cannot be used inside a tag");
+}
+
+// cxymlLexerExpect names the tokens instead of printing enum numbers.
+static void test_expect_names_tokens(void)
+{
+    CxymlLexer l;
+    lexerFromStr(&l, "");
+    ASSERT_FALSE(cxymlLexerExpect(&l, CXYML_TOK_CTRL_END_IF, NULL));
+    ASSERT_ERROR_CONTAINS("expected '{{ /if }}' but found the end of the markup");
+}
+
+// Every token type has a name.
+static void test_token_names(void)
+{
+    for (int t = CXYML_TOK_EOF; t <= CXYML_TOK_ERROR; t++)
+        ASSERT_MSG(strcmp(cxymlTokenName((CxymlTokenType)t), "an unknown token") != 0,
+                   "token type without a name");
+}
+
+// Raw text runs to the matching closing tag, ignoring '<', '{{' and spaces.
+static void test_raw_text(void)
+{
+    CxymlLexer l;
+    lexerFromStr(&l, "if (a<b) { x = \"{{y}}\"; }  </SCRIPT >");
+    CxymlToken t = cxymlLexerRawText(&l, "script");
+    ASSERT_EQ(t.type, CXYML_TOK_RAW_TEXT);
+    ASSERT_STRN_EQ(t.start, t.len, "if (a<b) { x = \"{{y}}\"; }  ");
+    ASSERT_EQ(cxymlLexerNext(&l).type, CXYML_TOK_OPEN);
+    ASSERT_NO_ERRORS();
+}
+
+static void test_raw_text_unclosed(void)
+{
+    CxymlLexer l;
+    lexerFromStr(&l, "body { color: red }");
+    CxymlToken t = cxymlLexerRawText(&l, "style");
+    ASSERT_EQ(t.type, CXYML_TOK_ERROR);
+    ASSERT_ERROR_CONTAINS("<style> is not closed");
+}
+
 void run_lexer_tests(Log *log)
 {
     g_lexer_log = log;
@@ -998,4 +1066,12 @@ void run_lexer_tests(Log *log)
     RUN_TEST(test_ctrl_for_in_html_context);
     RUN_TEST(test_ctrl_if_else_chain_tokens);
     RUN_TEST(test_ctrl_peek_and_match);
+
+    SUITE("Lexer - review fixes");
+    RUN_TEST(test_interp_braces_in_string);
+    RUN_TEST(test_directive_inside_tag_is_error);
+    RUN_TEST(test_expect_names_tokens);
+    RUN_TEST(test_token_names);
+    RUN_TEST(test_raw_text);
+    RUN_TEST(test_raw_text_unclosed);
 }

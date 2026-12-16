@@ -9,21 +9,12 @@ type AttributeMap = HashMap[String, String]
 // HTML escaping
 // ============================================================================
 
-// HTML-escape a string so it is safe to embed in HTML text content or
-// attribute values.  Only the five characters that have special meaning
-// in HTML are replaced:
-//
-//   &  →  &amp;
-//   <  →  &lt;
-//   >  →  &gt;
-//   "  →  &quot;
-//   '  →  &#39;
-//
-// Called by the cxyml plugin's generated code to escape interpolated
-// expressions ({{ expr }}).  Static markup written by the plugin itself
-// is trusted and does NOT go through this path.
-//
-// Writes directly to the OutputStream to avoid allocating a temporary String.
+/// Writes `input` to `os` HTML-escaped, so it is safe inside element text or a quoted attribute value.
+/// Replaces the five special characters: `&` → `&amp;`, `<` → `&lt;`, `>` → `&gt;`, `"` → `&quot;`, `'` → `&#39;`.
+/// `T` may be a number or bool (written as is), any string type (a null String writes nothing),
+/// or an optional of those (nothing when absent). Any other type is a compile error.
+/// Writes straight to the stream; nothing is allocated.
+/// Escaping is right for text and attribute values only: not for URLs, `on*` handlers, `<script>` or `<style>`.
 pub func htmlEscape[T](os: &OutputStream, input: &const T): void {
     #if T.isNumber || T.isBoolean {
         os << input
@@ -56,6 +47,81 @@ pub func htmlEscape[T](os: &OutputStream, input: &const T): void {
     }
 }
 
+/// True when byte `b` may appear in an HTML attribute name as cxyml writes it:
+/// anything above space except DEL and the characters `"`, `'`, `<`, `>`, `/`, `=`, `&` and backtick.
+pub func isAttributeNameChar(b: u8): bool {
+    if b <= 0x20 || b == 0x7f {
+        return false
+    }
+    // "  '  <  >  /  =  &  `
+    return b != 0x22 && b != 0x27 && b != 0x3c && b != 0x3e &&
+           b != 0x2f && b != 0x3d && b != 0x26 && b != 0x60
+}
+
+/// Writes `name` to `os` as an attribute name, dropping every byte that `isAttributeNameChar` refuses.
+/// Used for attribute names that come from data (ViewBase attribute keys), so they cannot break out of the tag.
+pub func writeAttributeName(os: &OutputStream, name: strview): void {
+    const size = name.size()
+    for i in 0..size {
+        const c = name.[i]
+        if isAttributeNameChar(c as u8) {
+            os << c
+        }
+    }
+}
+
+// True when the first `n` bytes of `url` equal the lowercase ASCII word `scheme`, ignoring case.
+func schemeIs(url: strview, n: u64, scheme: strview): bool {
+    if n != scheme.size() {
+        return false
+    }
+    for i in 0..n {
+        var b = url.[i] as u8
+        if b >= 0x41 && b <= 0x5a {
+            b = b + 0x20
+        }
+        if b != (scheme.[i] as u8) {
+            return false
+        }
+    }
+    return true
+}
+
+/// True when `url` is safe to write into an `href` or `src`: either it has no scheme (a path, `?query` or `#fragment`),
+/// or its scheme is `http`, `https`, `mailto` or `tel` (any case). A scheme is the text before the first `:` that
+/// comes before any `/`, `?` or `#`; so `javascript:`, `data:`, `vbscript:` and schemes with spaces or control
+/// characters in them are refused. An empty url is safe.
+pub func isSafeUrl(url: strview): bool {
+    const size = url.size()
+    for i in 0..size {
+        const b = url.[i] as u8
+        if b == 0x2f || b == 0x3f || b == 0x23 {
+            // '/', '?' or '#' before any ':' — no scheme
+            return true
+        }
+        if b == 0x3a {
+            // ':' — the text before it is the scheme
+            return schemeIs(url, i, "http") || schemeIs(url, i, "https") ||
+                   schemeIs(url, i, "mailto") || schemeIs(url, i, "tel")
+        }
+    }
+    return true
+}
+
+/// True when attribute `name` holds a URL that a browser may load or run: `href`, `src`, `action`, `formaction`,
+/// `poster`, `cite` or `xlink:href`. ViewBase drops such an attribute when `isSafeUrl` refuses its value.
+pub func isUrlAttribute(name: strview): bool {
+    return name == "href" || name == "src" || name == "action" || name == "formaction" ||
+           name == "poster" || name == "cite" || name == "xlink:href"
+}
+
+/// True when `tag` is an HTML void element (`br`, `img`, `input`, `meta`, ...): it has no closing tag and no children.
+pub func isVoidTag(tag: strview): bool {
+    return tag == "area" || tag == "base" || tag == "br" || tag == "col" || tag == "embed" ||
+           tag == "hr" || tag == "img" || tag == "input" || tag == "link" || tag == "meta" ||
+           tag == "param" || tag == "source" || tag == "track" || tag == "wbr"
+}
+
 struct _Quote[T] {
     _value: &const T
     func `init`(value: &const T) {
@@ -69,14 +135,17 @@ struct _Quote[T] {
     }
 }
 
+/// Wraps `value` so that streaming it writes `"value"` (in double quotes, not escaped).
+/// Keeps a reference to `value`, which must outlive the result.
 pub func Quote[T](value: &const T) => _Quote[T](value)
 
 // ============================================================================
 // when — conditional attribute / value helper
 // ============================================================================
 
-// Returns `value` if `cond` is true, or `null` if false.
-// Ideal for conditional attributes: <div {{ when(cond, "enabled") }} />
+/// Returns `value` when `cond` is true, else null (an empty optional).
+/// Meant for unnamed attributes, which write nothing for null: `<div {{ when(open, "open") }}>`
+/// or `<a {{ when(!!id, ("id", &id)) }}>`.
 pub func when[T](cond: bool, value: T): T? {
     if (cond)
         return &&value
@@ -87,25 +156,74 @@ pub func when[T](cond: bool, value: T): T? {
 // CxymlOutputStream — streaming HTML encoder
 // ============================================================================
 
-// An OutputStream wrapper that HTML-escapes all content written to it.
-// Used by the cxyml plugin to encode dynamic interpolations ({{ expr }})
-// and dynamic attribute values without manual escaping calls.
+/// An OutputStream that encodes everything written to it before passing it on to the wrapped stream.
+/// Every `cxyml::render` that has dynamic content declares one, named `_xmlStream`, around its `os`;
+/// `{{ expr }}` text and attribute values are written through it.
+///
+/// It has two modes:
+/// - text (the default): HTML-escapes `& < > " '` like `htmlEscape`;
+/// - attribute name (`nameMode`): drops every byte `isAttributeNameChar` refuses; in list mode whitespace is
+///   kept as a separator, so a string can carry several flag names (`"disabled hidden"`).
 pub class CxymlOutputStream : OutputStream {
     - _os: &OutputStream
+    - _names: u8 = 0
 
+    /// Wraps `os`, which must outlive this stream. Starts in text mode.
     func `init`(os: &OutputStream) {
         _os = os
     }
 
+    /// The wrapped stream, for writing markup that must not be encoded.
     @inline
     const func os() => _os
 
+    /// Switches to attribute-name mode until `textMode` is called. With `list` true, whitespace is written as a
+    /// single space between names; otherwise it is dropped like any other invalid byte.
+    @inline
+    func nameMode(list: bool): void {
+        _names = list ? 2`u8 : 1`u8
+    }
+
+    /// Switches back to text mode (HTML escaping).
+    @inline
+    func textMode(): void {
+        _names = 0
+    }
+
+    // Writes the bytes of an attribute name: valid name bytes pass, whitespace becomes one space in list mode,
+    // anything else is dropped. Returns `size` (all input is consumed).
+    func appendName(p: ^const char, size: u64): u64 {
+        var start: u64 = 0
+        for i in 0..size {
+            const b = p.[i] as u8
+            if !isAttributeNameChar(b) {
+                if (i > start) {
+                    _os.append((p + start) !: ^const void, i - start)
+                }
+                if _names == 2 && (b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0d || b == 0x0c) {
+                    _os.append(" " !: ^const void, 1)
+                }
+                start = i + 1
+            }
+        }
+        if (start < size) {
+            _os.append((p + start) !: ^const void, size - start)
+        }
+        return size
+    }
+
+    /// Encodes `size` bytes at `str` for the current mode and writes them to the wrapped stream.
+    /// Returns `size`, or 0 for a null or empty input.
     @override
     func append(str: ^const void, size: u64): u64? {
         if (str == null || size == 0)
             return 0`u64
 
         const p = str !: ^const char
+        if _names != 0 {
+            return appendName(p, size)
+        }
+
         var start: u64 = 0
 
         for i in 0..size {
@@ -139,19 +257,28 @@ pub class CxymlOutputStream : OutputStream {
 }
 
 // Global macro — instantiates CxymlOutputStream from any module without an import.
+// The plugin emits `var _xmlStream = cxymlOutputStream(os)` at the top of a render with dynamic content.
 macro cxymlOutputStream(OS) = (module.CxymlOutputStream(OS!))
 
 // ============================================================================
 // Custom attribute rendering
 // ============================================================================
 
-// Renders dynamic custom attributes inside an opening tag:
-//   <div {{ CustomAttribute() }} {{ isChecked ? "checked" : null }}>
-// Supports:
-//   - Structs with operator `!!` and `str(os: &OutputStream)`
-//   - Strings (String, strview, raw string)
-//   - Optionals and pointers (rendered only when present / non-null)
-pub func renderAttribute[T](os: &OutputStream, xmlStream: &OutputStream, val: &const T): void {
+/// Writes an unnamed attribute expression, `<div {{ val }}>`, inside an opening tag. The plugin calls it (through the
+/// `cxymlRenderAttribute` macro) with the raw stream `os`, the encoding stream `xmlStream`, and the value.
+///
+/// What is written for each type of `val`, always with a leading space:
+/// - optional or pointer: nothing when absent or null, else the value as below;
+/// - struct or class with `name(os)` and `value(os)`: `name="value"`; the name is filtered to valid name
+///   characters and the value HTML-escaped; when it also has `!!`, nothing unless that is true;
+/// - any string: one or more flag names (`disabled`, `"open hidden"`); bytes that are not valid in a name are
+///   dropped, so `"onclick=alert(1)"` cannot add a valued attribute; null or empty writes nothing;
+/// - 2-tuple `(name, value)`: `name="value"`, the name filtered and the value escaped;
+/// - other struct or class (one with only `str(os)`): its `str` output is written raw. This is the trusted path for
+///   hand-written attribute writers, which must escape any data they write themselves; when it has `!!`, nothing
+///   unless that is true.
+/// Any other type is a compile error.
+pub func renderAttribute[T](os: &OutputStream, xmlStream: &CxymlOutputStream, val: &const T): void {
     #if T.isOptional {
         if val {
             renderAttribute(os, xmlStream, *val)
@@ -165,36 +292,41 @@ pub func renderAttribute[T](os: &OutputStream, xmlStream: &OutputStream, val: &c
     else #if (has_member!(#T, "name", #const func(_: &OutputStream) -> void) &&
               has_member!(#T, "value", #const func(_: &OutputStream) -> void)) {
         #if (has_member!(#T, "op__truthy", #const func() -> bool)) {
-            if val {
-                os << " "
-                val.name(os)
-                os << "=\""
-                val.value(xmlStream)
-                os << "\""
+            if !val {
+                return
             }
         }
-        else {
-            os << " "
-            val.name(os)
-            os << "=\""
-            val.value(xmlStream)
-            os << "\""
-        }
+        os << " "
+        xmlStream.nameMode(false)
+        val.name(xmlStream)
+        xmlStream.textMode()
+        os << "=\""
+        val.value(xmlStream)
+        os << "\""
     }
     else #if T.isString {
         #if T.isClass {
             if val != null && !val.empty() {
-                os << " " << val
+                os << " "
+                xmlStream.nameMode(true)
+                xmlStream << val
+                xmlStream.textMode()
             }
         }
         else #if T.isStruct {
             if !val.empty() {
-                os << " " << val
+                os << " "
+                xmlStream.nameMode(true)
+                xmlStream << val
+                xmlStream.textMode()
             }
         }
         else {
             if val != null && strlen(val) > 0 {
-                os << " " << val
+                os << " "
+                xmlStream.nameMode(true)
+                xmlStream << val
+                xmlStream.textMode()
             }
         }
     }
@@ -221,7 +353,10 @@ pub func renderAttribute[T](os: &OutputStream, xmlStream: &OutputStream, val: &c
         }
     }
     else #if T.isTuple && T.membersCount == 2 {
-        os << " " << val.0
+        os << " "
+        xmlStream.nameMode(false)
+        xmlStream << val.0
+        xmlStream.textMode()
         os << "=\""
         xmlStream << val.1
         os << "\""
@@ -231,31 +366,39 @@ pub func renderAttribute[T](os: &OutputStream, xmlStream: &OutputStream, val: &c
     }
 }
 
-// Global macro — delegates to module.renderAttribute passing both os and xmlStream
+// Global macro — the plugin emits `cxymlRenderAttribute(os, _xmlStream, expr)` for each unnamed `{{ expr }}`
+// inside a tag; it calls renderAttribute in this module.
 macro cxymlRenderAttribute(OS, XMLSTREAM, ARGS) = (module.renderAttribute(OS!, XMLSTREAM!, ARGS!))
 
 // ============================================================================
 // ViewBase — attribute management and render contract
 // ============================================================================
 
+/// The base of every cxyml view: a parent link, an optional attribute map, the `action` hook and the
+/// `render(os)` contract. Classes that use `cxyml::render` usually extend `View` (or ui-kit's SsrPageComponent).
 pub class ViewBase {
     - _attributes: AttributeMap = null;
     - _parent: &This? = null;
     - _rootParent: &This? = null;
 
-    // Parent management
+    /// Sets the parent view. The generated code calls it with `this` before rendering a component or an
+    /// `<@insert>`ed view. Clears the cached root, so `rootParent` looks it up again.
     @inline
     func setParent(parent: &This): void {
         _parent = parent
+        _rootParent = null
     }
 
+    /// The parent view, or null for a root.
     @inline
     const func parent() => _parent
 
-    // Action hook
+    /// Hook called by `<@id:tag ...>` markup (for example `<@record:div>`) just before the tag is written, with
+    /// `id` the part before the colon and `tag` the element name. Does nothing unless overridden.
     virtual func action(@unused id: strview, @unused tag: strview): void {}
 
-    // A cached reference to the genesis (root) view.
+    /// The top-most ancestor (the view with no parent), or null when this view has no parent. Cached after the
+    /// first call; `setParent` clears the cache.
     @inline
     func rootParent() {
         if _rootParent {
@@ -277,7 +420,7 @@ pub class ViewBase {
         return null
     }
 
-    // Attribute management
+    /// Sets attribute `key` to `value`, replacing an earlier value. Creates the map on first use.
     func setAttribute(key: String, value: String): void {
         if (_attributes == null) {
             _attributes = AttributeMap()
@@ -285,6 +428,7 @@ pub class ViewBase {
         _attributes.insert(&&key, &&value)
     }
 
+    /// The value of attribute `key`, or null when it is not set.
     const func getAttribute(key: String): &String? {
         if _attributes == null {
             return null
@@ -292,6 +436,7 @@ pub class ViewBase {
         return _attributes.get(key)
     }
 
+    /// Removes attribute `key`; does nothing when it is not set.
     func removeAttribute(key: String) {
         if (_attributes == null) {
             return
@@ -299,18 +444,43 @@ pub class ViewBase {
         _attributes.remove(key)
     }
 
+    /// Removes every attribute.
     func clearAttributes(): void {
         if (_attributes != null) {
             _attributes.clear()
         }
     }
 
+    /// Writes the attribute map to `os` as ` key="value"` pairs, each with a leading space.
+    /// Keys are filtered to valid name characters (`writeAttributeName`) and values HTML-escaped; a URL attribute
+    /// (`isUrlAttribute`) whose value `isSafeUrl` refuses is left out. A null value writes `key=""`.
+    func renderAttributes(os: &OutputStream): void {
+        if (_attributes == null) {
+            return
+        }
+        for (key, value: _attributes) {
+            var name = key.s()
+            if value != null && isUrlAttribute(name) && !isSafeUrl(value.s()) {
+                continue
+            }
+            os << " "
+            writeAttributeName(os, name)
+            os << "=\""
+            if value != null {
+                htmlEscape(os, value)
+            }
+            os << "\""
+        }
+    }
+
     // Specialised attribute helpers — class and id
 
+    /// Sets the `class` attribute to `className`.
     func setClass(className: String): void {
         setAttribute("class".S, &&className)
     }
 
+    /// A copy of the `class` attribute, or null when it is not set.
     const func getClass(): String {
         var result = getAttribute("class".S)
         if (result) {
@@ -319,6 +489,7 @@ pub class ViewBase {
         return null
     }
 
+    /// Appends `className` to the `class` attribute, separated by a space; sets it when there is none.
     func addClass(className: String): void {
         var current = getClass()
         if (current == null) {
@@ -329,10 +500,12 @@ pub class ViewBase {
         }
     }
 
+    /// Not implemented: does nothing.
     func removeClass(@unused className: String): void {
         // TODO: Implement class removal logic
     }
 
+    /// A copy of the `id` attribute, or null when it is not set.
     const func getId(): String {
         var id = getAttribute("id".S)
         if id {
@@ -342,10 +515,12 @@ pub class ViewBase {
         return null
     }
 
+    /// Sets the `id` attribute.
     func setId(id: String): void {
         setAttribute("id".S, &&id)
     }
 
+    /// Writes this view's HTML to `os`. Subclasses implement it, usually with `cxyml::render(...)`.
     virtual func render(os: &OutputStream): void
 }
 
@@ -353,75 +528,82 @@ pub class ViewBase {
 // View — composable element with children and a tag name
 // ============================================================================
 
+/// A view with a tag name and child views, which renders itself as an element: `<tag attrs>children</tag>`.
+/// A void tag (`isVoidTag`) renders `<tag attrs />` and no children; a view with no tag renders only its children.
+/// Templates that use `cxyml::render` extend View and override `render`.
 pub class View: ViewBase {
 
     _children: Vector[ViewBase] = null;
     _tag: String = null
 
+    /// An empty view: no tag, no children, no attributes.
     func `init`() {}
 
     // Child management
 
+    /// Appends `child` and makes this view its parent.
     func addChild(child: This): void {
         if (_children == null) {
             _children = Vector[ViewBase]()
         }
         child._parent = this
+        child._rootParent = null
         _children.push(&&child)
     }
 
+    /// Removes the child at `index` and clears its parent. Returns false when `index` is out of range.
     func removeChild(index: u64): bool {
         if (_children == null || index >= _children.size()) {
             return false
         }
         _children.[index as i32]._parent = null
+        _children.[index as i32]._rootParent = null
         _children.removeAt(index as i32)
         return true
     }
 
+    /// Removes every child and clears their parents.
     func clearChildren(): void {
         if (_children != null) {
             for (child: _children) {
                 child.0._parent = null
+                child.0._rootParent = null
             }
             _children.clear()
         }
     }
 
+    /// Writes `<tag attrs>children</tag>` to `os`: attributes through `renderAttributes` (escaped), then each
+    /// child's `render`. A void tag writes `<tag attrs />`; a view with no tag writes only its children.
     @override
     virtual func render(os: &OutputStream): void {
-        // Opening tag
-        os << "<"
-        if _tag != null {
-            os << _tag
-        }
-
-        // Attributes
-        if (_attributes != null) {
-            for (key, value: _attributes) {
-                os << " " << key << "=\""
-                if value != null {
-                    os << value
+        if _tag == null || _tag.empty() {
+            if (_children != null) {
+                for child: _children {
+                    child.0.render(os)
                 }
-                os << "\""
             }
+            return
         }
 
+        os << "<" << _tag
+        renderAttributes(os)
+
+        if isVoidTag(_tag.s()) {
+            os << " />"
+            return
+        }
+
+        os << ">"
         if (_children != null) {
-            os << ">"
             for child: _children {
                 child.0.render(os)
             }
-            os << "</"
-            if _tag != null {
-                os << _tag
-            }
-            os << ">"
-        } else {
-            os << " />"
         }
+        os << "</" << _tag << ">"
     }
 
+    /// Renders this view into a new String and returns it.
     virtual func renderToString(): String {
         var s = String()
         render(&s)
@@ -430,12 +612,15 @@ pub class View: ViewBase {
 
     // Getters
 
+    /// The tag name (null for a view with no tag).
     @inline
     const func tag() => &_tag
 
+    /// The number of children.
     @inline
     const func childrenCount() => _children != null ? _children.size() : 0
 
+    /// The parent view, or null for a root.
     @inline
     const func parent() => _parent
 }
@@ -471,6 +656,8 @@ struct _HxNotEmpty[T] {
     }
 }
 
+/// An unnamed-attribute value that writes `name="value"` (value escaped) only when the string `value` is not null
+/// or empty: `<div {{ HxNotEmpty("title", &_title) }}>`. Keeps a reference to `value`, which must outlive it.
 pub func HxNotEmpty[T](name: string, value: &const T) => _HxNotEmpty[T](name, value)
 
 // ============================================================================
@@ -673,8 +860,8 @@ test "when helper false condition" {
 test "when helper with String" {
     var raw = String()
     var xmlStream = CxymlOutputStream(&raw)
-    renderAttribute(&raw, &xmlStream, when(true, "data-active=\"true\"".S))
-    ok!(raw == " data-active=\"true\"")
+    renderAttribute(&raw, &xmlStream, when(true, "data-active".S))
+    ok!(raw == " data-active")
 
     var raw2 = String()
     var xmlStream2 = CxymlOutputStream(&raw2)
@@ -687,4 +874,119 @@ test "renderAttribute 2-tuple (name, value)" {
     var xmlStream = CxymlOutputStream(&raw)
     renderAttribute(&raw, &xmlStream, ("data-id", "123 & <456>"))
     ok!(raw == " data-id=\"123 &amp; &lt;456&gt;\"")
+}
+
+test "renderAttribute string drops characters invalid in a name" {
+    var raw = String()
+    var xmlStream = CxymlOutputStream(&raw)
+    renderAttribute(&raw, &xmlStream, "x onclick=\"alert('1')\"><script>".S)
+    ok!(raw == " x onclickalert(1)script")
+}
+
+test "renderAttribute string keeps several flag names" {
+    var raw = String()
+    var xmlStream = CxymlOutputStream(&raw)
+    renderAttribute(&raw, &xmlStream, "disabled  hidden")
+    ok!(raw == " disabled  hidden")
+}
+
+test "renderAttribute tuple name is filtered and value escaped" {
+    var raw = String()
+    var xmlStream = CxymlOutputStream(&raw)
+    renderAttribute(&raw, &xmlStream, ("a\" onload=\"x", "<v>"))
+    ok!(raw == " aonloadx=\"&lt;v&gt;\"")
+}
+
+struct TestBadNameAttr {
+    func `init`() {}
+    const func name(os: &OutputStream) {
+        os << "title><img src=x"
+    }
+    const func value(os: &OutputStream) {
+        os << "ok"
+    }
+}
+
+test "renderAttribute name and value struct filters the name" {
+    var raw = String()
+    var xmlStream = CxymlOutputStream(&raw)
+    renderAttribute(&raw, &xmlStream, TestBadNameAttr())
+    ok!(raw == " titleimgsrcx=\"ok\"")
+    // the stream is back in text mode afterwards
+    xmlStream << "<"
+    ok!(raw == " titleimgsrcx=\"ok\"&lt;")
+}
+
+test "View escapes attribute values and filters names" {
+    var view = View()
+    view._tag = "div".S
+    view.setAttribute("title".S, "\"><script>".S)
+    view.setAttribute("x\" onclick=\"y".S, "1".S)
+    var html = view.renderToString()
+    ok!(html.contains(" title=\"&quot;&gt;&lt;script&gt;\""))
+    ok!(html.contains(" xonclicky=\"1\""))
+    ok!(!html.contains("<script>"))
+}
+
+test "View drops unsafe URL attributes" {
+    var view = View()
+    view._tag = "a".S
+    view.setAttribute("href".S, "javascript:alert(1)".S)
+    ok!(view.renderToString() == "<a></a>")
+
+    var ok1 = View()
+    ok1._tag = "a".S
+    ok1.setAttribute("href".S, "/path?q=1".S)
+    ok!(ok1.renderToString() == "<a href=\"/path?q=1\"></a>")
+}
+
+test "isSafeUrl" {
+    ok!(isSafeUrl("https://example.com"))
+    ok!(isSafeUrl("HTTP://example.com"))
+    ok!(isSafeUrl("mailto:a@b.c"))
+    ok!(isSafeUrl("/a/b:c"))
+    ok!(isSafeUrl("?page=2"))
+    ok!(isSafeUrl("#top"))
+    ok!(isSafeUrl("page.html"))
+    ok!(isSafeUrl(""))
+    ok!(!isSafeUrl("javascript:alert(1)"))
+    ok!(!isSafeUrl("JavaScript:alert(1)"))
+    ok!(!isSafeUrl(" javascript:x"))
+    ok!(!isSafeUrl("java\tscript:x"))
+    ok!(!isSafeUrl("data:text/html,x"))
+}
+
+test "View with no children closes a non-void tag" {
+    var view = View()
+    view._tag = "div".S
+    ok!(view.renderToString() == "<div></div>")
+
+    var br = View()
+    br._tag = "br".S
+    ok!(br.renderToString() == "<br />")
+}
+
+test "View with no tag renders only its children" {
+    var frag = View()
+    var child = View()
+    child._tag = "span".S
+    frag.addChild(&&child)
+    ok!(frag.renderToString() == "<span></span>")
+
+    var empty = View()
+    ok!(empty.renderToString() == "")
+}
+
+test "setParent clears the cached root" {
+    var rootA = View()
+    var rootB = View()
+    var child = View()
+    rootA.setId("a".S)
+    rootB.setId("b".S)
+    child.setParent(&rootA)
+    var first = child.rootParent()
+    ok!(!!first && (*first).getId() == "a".S)
+    child.setParent(&rootB)
+    var second = child.rootParent()
+    ok!(!!second && (*second).getId() == "b".S)
 }

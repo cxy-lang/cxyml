@@ -1146,6 +1146,169 @@ static void test_parse_orphaned_end_if(void)
 // Test suite entry point (called from main.c)
 // ============================================================================
 
+// ============================================================================
+// Parser - review fixes
+// ============================================================================
+
+// An unnamed {{ }} on <@insert> is an error, not a crash (finding 3).
+static void test_parse_insert_unnamed_attr_no_crash(void)
+{
+    setupParser();
+    CxymlNode *tree = parse("<@insert {{ x }} view={{ v }} />");
+    ASSERT_NULL(tree);
+    ASSERT_HAS_ERRORS();
+    ASSERT_ERROR_CONTAINS("<@insert> takes only one attribute");
+    teardownParser();
+}
+
+// <@insert> does not swallow its parent's closing tag (finding 15).
+static void test_parse_insert_keeps_parent_close(void)
+{
+    setupParser();
+    CxymlNode *tree = parse("<div><@insert view={{ v }}></div>");
+    ASSERT_NOT_NULL(tree);
+    ASSERT_STR_EQ(tree->element.tag, "div");
+    CxymlNode *child = firstChild(tree);
+    ASSERT_NOT_NULL(child);
+    ASSERT_EQ(cxymlNodeKind(child), CXYML_NODE_INSERT);
+    ASSERT_NULL(nextSibling(child));
+    ASSERT_NO_ERRORS();
+    teardownParser();
+}
+
+static void test_parse_insert_explicit_close(void)
+{
+    setupParser();
+    CxymlNode *tree = parse("<div><@insert view={{ v }}></@insert></div>");
+    ASSERT_NOT_NULL(tree);
+    ASSERT_EQ(cxymlNodeKind(firstChild(tree)), CXYML_NODE_INSERT);
+    ASSERT_NO_ERRORS();
+    teardownParser();
+}
+
+// An unclosed element is an error (finding 5).
+static void test_parse_unclosed_element(void)
+{
+    setupParser();
+    CxymlNode *tree = parse("<div>hi");
+    ASSERT_NULL(tree);
+    ASSERT_ERROR_CONTAINS("<div> is not closed; expected '</div>'");
+    teardownParser();
+}
+
+// A void element without '/>' does not take its siblings (finding 6).
+static void test_parse_void_without_slash(void)
+{
+    setupParser();
+    CxymlNode *tree = parse("<div><input type=\"text\"><br><span>x</span></div>");
+    ASSERT_NOT_NULL(tree);
+    CxymlNode *input = firstChild(tree);
+    ASSERT_STR_EQ(input->element.tag, "input");
+    ASSERT_TRUE(input->element.selfClosing);
+    ASSERT_NULL(input->element.children);
+    CxymlNode *br = nextSibling(input);
+    ASSERT_STR_EQ(br->element.tag, "br");
+    CxymlNode *span = nextSibling(br);
+    ASSERT_STR_EQ(span->element.tag, "span");
+    ASSERT_NO_ERRORS();
+    teardownParser();
+}
+
+// A stray closing tag is an error with a clear message.
+static void test_parse_stray_closing_tag(void)
+{
+    setupParser();
+    CxymlNode *tree = parse("</div>");
+    ASSERT_NULL(tree);
+    ASSERT_ERROR_CONTAINS("closing tag has no matching opening tag");
+    teardownParser();
+}
+
+// Directives left open name what is missing (finding 12).
+static void test_parse_if_unclosed_at_eof(void)
+{
+    setupParser();
+    CxymlNode *tree = parse("{{ if x }}<p>a</p>");
+    ASSERT_NULL(tree);
+    ASSERT_ERROR_CONTAINS("'{{ if }}' is not closed: expected '{{ /if }}' before the end of the markup");
+    teardownParser();
+}
+
+static void test_parse_for_unclosed_at_eof(void)
+{
+    setupParser();
+    CxymlNode *tree = parse("{{ for x in xs }}<p>a</p>");
+    ASSERT_NULL(tree);
+    ASSERT_ERROR_CONTAINS("'{{ for }}' is not closed: expected '{{ /for }}'");
+    teardownParser();
+}
+
+static void test_parse_if_unclosed_in_element(void)
+{
+    setupParser();
+    CxymlNode *tree = parse("<div>{{ if x }}<p>a</p></div>");
+    ASSERT_NULL(tree);
+    ASSERT_ERROR_CONTAINS("'{{ if }}' is not closed: expected '{{ /if }}' before a closing tag");
+    teardownParser();
+}
+
+// <script> and <style> content is raw (finding 11).
+static void test_parse_script_raw(void)
+{
+    setupParser();
+    CxymlNode *tree = parse("<script>if (a<b) { f(\"{{x}}\"); }\n  g();</script>");
+    ASSERT_NOT_NULL(tree);
+    CxymlNode *text = firstChild(tree);
+    ASSERT_EQ(cxymlNodeKind(text), CXYML_NODE_TEXT);
+    ASSERT_STR_EQ(text->text.value, "if (a<b) { f(\"{{x}}\"); }\n  g();");
+    ASSERT_NULL(nextSibling(text));
+    ASSERT_NO_ERRORS();
+    teardownParser();
+}
+
+static void test_parse_empty_script(void)
+{
+    setupParser();
+    CxymlNode *tree = parse("<script src=\"/a.js\"></script>");
+    ASSERT_NOT_NULL(tree);
+    ASSERT_NULL(firstChild(tree));
+    ASSERT_NO_ERRORS();
+    teardownParser();
+}
+
+// <pre> keeps its whitespace (finding 14).
+static void test_parse_pre_keeps_whitespace(void)
+{
+    setupParser();
+    CxymlNode *tree = parse("<pre>  a\n    b  </pre>");
+    ASSERT_NOT_NULL(tree);
+    ASSERT_STR_EQ(firstChild(tree)->text.value, "  a\n    b  ");
+    ASSERT_NO_ERRORS();
+    teardownParser();
+}
+
+// A space on the same line before a directive is kept (finding 13).
+static void test_parse_space_before_directive(void)
+{
+    setupParser();
+    CxymlNode *tree = parse("<p>Spent {{ if x }}$5{{ /if }}</p>");
+    ASSERT_NOT_NULL(tree);
+    ASSERT_STR_EQ(firstChild(tree)->text.value, "Spent ");
+    ASSERT_NO_ERRORS();
+    teardownParser();
+}
+
+// Indentation (a line break) before a directive is still trimmed.
+static void test_parse_newline_before_directive_trimmed(void)
+{
+    setupParser();
+    CxymlNode *tree = parse("<p>Spent\n    {{ if x }}$5{{ /if }}</p>");
+    ASSERT_NOT_NULL(tree);
+    ASSERT_STR_EQ(firstChild(tree)->text.value, "Spent");
+    ASSERT_NO_ERRORS();
+    teardownParser();
+}
+
 void run_parser_tests(Log *log)
 {
     g_parser_log = log;
@@ -1254,4 +1417,20 @@ void run_parser_tests(Log *log)
     RUN_TEST(test_parse_orphaned_end_for);
     RUN_TEST(test_parse_orphaned_else);
     RUN_TEST(test_parse_orphaned_end_if);
+
+    SUITE("Parser - review fixes");
+    RUN_TEST(test_parse_insert_unnamed_attr_no_crash);
+    RUN_TEST(test_parse_insert_keeps_parent_close);
+    RUN_TEST(test_parse_insert_explicit_close);
+    RUN_TEST(test_parse_unclosed_element);
+    RUN_TEST(test_parse_void_without_slash);
+    RUN_TEST(test_parse_stray_closing_tag);
+    RUN_TEST(test_parse_if_unclosed_at_eof);
+    RUN_TEST(test_parse_for_unclosed_at_eof);
+    RUN_TEST(test_parse_if_unclosed_in_element);
+    RUN_TEST(test_parse_script_raw);
+    RUN_TEST(test_parse_empty_script);
+    RUN_TEST(test_parse_pre_keeps_whitespace);
+    RUN_TEST(test_parse_space_before_directive);
+    RUN_TEST(test_parse_newline_before_directive_trimmed);
 }

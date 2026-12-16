@@ -5,27 +5,35 @@
 //
 // Grammar (simplified EBNF):
 //
-//   document    ::= node*
-//   node        ::= element | text | interp | for_dir | if_dir
-//   element     ::= self_closing | open_element
-//   self_closing ::= '<' IDENT attr* '/>'
-//   open_element ::= '<' IDENT attr* '>' node* '</' IDENT '>'
-//   attr         ::= IDENT ('=' (STRING | interp))?
+//   document     ::= node*
+//   node         ::= element | insert | text | interp | for_dir | if_dir
+//   element      ::= '<' tag attr* '/>'
+//                  | '<' VOID_TAG attr* '>'                     (no children)
+//                  | '<' RAW_TAG attr* '>' RAW_TEXT '</' RAW_TAG '>'
+//                  | '<' tag attr* '>' node* '</' tag '>'
+//   tag          ::= IDENT | '@' IDENT ':' IDENT               (action hook)
+//   insert       ::= '<@insert' 'view' '=' interp ( '/>' | '>' ( '</@insert>' )? )
+//   attr         ::= IDENT ( '=' ( STRING | interp ) )?  |  interp
 //   text         ::= TEXT
 //   interp       ::= INTERP_EXPR
 //   for_dir      ::= CTRL_FOR IDENT IN INTERP_EXPR node* CTRL_END_FOR
-//   if_dir       ::= CTRL_IF INTERP_EXPR node* else_chain CTRL_END_IF
-//   else_chain   ::= (CTRL_ELSE_IF INTERP_EXPR node* else_chain)?
-//                  | (CTRL_ELSE node*)?
-//                  | ε
+//   if_dir       ::= CTRL_IF node* else_chain CTRL_END_IF
+//   else_chain   ::= ( CTRL_ELSE_IF node* else_chain )?
+//                  | ( CTRL_ELSE node* )?
+//
+//   VOID_TAG = area base br col embed hr img input link meta param source
+//              track wbr;  RAW_TAG = script style
 //
 // Component vs built-in distinction:
 //   Tags beginning with an uppercase letter are treated as custom components
-//   (Uppercase = call .render(os)), lowercase = emit raw HTML strings.
+//   (Uppercase = construct and call .render(os)), lowercase = HTML written
+//   as strings.
+//
+// Errors: the first error stops the parse (p->failed) and cxymlParse
+// returns NULL, so codegen never sees a half-built tree.
 //
 // Expression parsing is NOT done here - raw expression strings captured
 // inside {{ }} are passed to cxyParseExpression() in the codegen phase.
-// CXY provides its own parser/lexer for that purpose.
 //
 
 #include "state.h"
@@ -39,43 +47,89 @@
 // Internal parser context - stack allocated, not stored in CxymlState
 typedef struct {
     CxymlLexer *lexer;
-    MemPool    *pool;    // ctx->pool - allocations have AstNode lifetime
+    MemPool    *pool;       // ctx->pool - allocations have AstNode lifetime
     StrPool    *strings;
     struct Log *L;
+    u32         preserveWs; // > 0 inside <pre> / <textarea>
+    bool        failed;     // an error was reported; stop parsing
 } CxymlParser;
 
 // ============================================================================
 // Parser helpers
 // ============================================================================
 
+// Returns the next token without consuming it.
 static CxymlToken parserPeek(CxymlParser *p)
 {
     return cxymlLexerPeek(p->lexer);
 }
 
+// Consumes and returns the next token.
 static CxymlToken parserNext(CxymlParser *p)
 {
     return cxymlLexerNext(p->lexer);
 }
 
+// Returns true when the next token has the given type (not consumed).
 static bool parserCheck(CxymlParser *p, CxymlTokenType type)
 {
     return cxymlLexerCheck(p->lexer, type);
 }
 
+// Consumes the next token when it has the given type; `out` (may be NULL)
+// receives it.  Returns true when it matched.
 static bool parserMatch(CxymlParser *p, CxymlTokenType type, CxymlToken *out)
 {
     return cxymlLexerMatch(p->lexer, type, out);
 }
 
+// Consumes the next token and requires the given type; on a mismatch the
+// lexer logs "expected X but found Y" and the parse is marked failed.
+// Returns true when it matched.
 static bool parserExpect(CxymlParser *p, CxymlTokenType type, CxymlToken *out)
 {
-    return cxymlLexerExpect(p->lexer, type, out);
+    if (cxymlLexerExpect(p->lexer, type, out))
+        return true;
+    p->failed = true;
+    return false;
 }
 
-// Allocate a CxymlNode from the AstNode cache in ctx->pool.
-// sizeof(CxymlNode) == sizeof(AstNode) by design (union overlay).
-// The tag field encodes the cxyml node kind using CXYML_TAG_* sentinel values.
+// Logs an error at `loc` (format and args as for logError) and marks the
+// parse failed.  Always returns NULL so callers can `return parserError(...)`.
+static void *parserError(CxymlParser      *p,
+                         const FileLoc    *loc,
+                         const char       *fmt,
+                         const FormatArg  *args)
+{
+    logError(p->L, loc, fmt, args);
+    p->failed = true;
+    return NULL;
+}
+
+// True while parsing may go on: no error reported, and the next token is
+// neither the end of input nor a lexer error.
+static bool parserCanContinue(CxymlParser *p)
+{
+    if (p->failed)
+        return false;
+    if (parserCheck(p, CXYML_TOK_ERROR)) {
+        p->failed = true; // the lexer already logged it
+        return false;
+    }
+    return !parserCheck(p, CXYML_TOK_EOF);
+}
+
+// True when the next token starts a closing tag '</...'.  After peeking
+// OPEN the lexer has moved past '<', so the raw next character tells.
+static bool parserAtClosingTag(CxymlParser *p)
+{
+    return parserCheck(p, CXYML_TOK_OPEN) &&
+           cxymlLexerPeekChar(p->lexer) == '/';
+}
+
+// Allocates a zeroed CxymlNode of `kind` at `loc` from the AstNode cache in
+// ctx->pool.  sizeof(CxymlNode) == sizeof(AstNode) by design (union
+// overlay); the tag field holds the CXYML_TAG_* sentinel for the kind.
 static CxymlNode *allocNode(CxymlParser *p, CxymlNodeKind kind, FileLoc loc)
 {
     CxymlNode *node = allocFromCacheOrPool(p->pool, memAstNode, sizeof(AstNode));
@@ -94,24 +148,29 @@ static CxymlNode *allocNode(CxymlParser *p, CxymlNodeKind kind, FileLoc loc)
     return node;
 }
 
-// Intern a sized string from a token into the string pool
+// Interns the bytes of `tok` into the string pool and returns them
+// NUL-terminated.  Tokens point into the source buffer, so everything kept
+// in the tree is interned; the buffer may be freed after the parse.
 static const char *internToken(CxymlParser *p, const CxymlToken *tok)
 {
     return makeStringSized(p->strings, tok->start, tok->len);
 }
 
-// Trim whitespace from both ends of a string, collapse internal runs to one
-// space, and intern the result into the string pool.
-// When trimTrailing is false the single trailing space (if any) is kept —
-// this preserves the space between text and a following interpolation.
+// Folds the whitespace of a text run and interns the result.
+//
+// src, len     – the raw text
+// trimLeading  – drop leading whitespace (also dropped when the text opens
+//                with a newline, i.e. it is block indentation)
+// trimTrailing – drop the single trailing space left after folding
+// Every run of whitespace becomes one space.  Returns the interned text,
+// which may be "".
 static const char *normaliseText(CxymlParser *p,
                                   const char  *src,
                                   u32          len,
                                   bool         trimLeading,
                                   bool         trimTrailing)
 {
-    // Build a temporary buffer on the stack (text nodes are typically short).
-    // For very long text the pool is used as scratch space.
+    // Scratch buffer from the pool (freed with it).
     char  *buf  = allocFromMemPool(p->pool, len + 1);
     u32    out  = 0;
     // Start in whitespace-skipping mode only when the text opens with a
@@ -136,9 +195,6 @@ static const char *normaliseText(CxymlParser *p,
         }
     }
 
-    // Trim trailing space only when the caller requests it.
-    // When text is followed by an interpolation the trailing space is
-    // meaningful content and must be preserved.
     if (trimTrailing && out > 0 && buf[out - 1] == ' ')
         out--;
 
@@ -146,11 +202,58 @@ static const char *normaliseText(CxymlParser *p,
     return makeStringSized(p->strings, buf, out);
 }
 
+// True when the text ends in whitespace that has no line break in it, i.e.
+// a space typed between two inline items ("Spent {{ if x }}").
+static bool endsWithInlineSpace(const char *src, u32 len)
+{
+    if (len == 0 || !isAsciiSpace(src[len - 1]))
+        return false;
+    for (u32 i = len; i > 0 && isAsciiSpace(src[i - 1]); i--) {
+        if (src[i - 1] == '\n' || src[i - 1] == '\r')
+            return false;
+    }
+    return true;
+}
+
+// True when the next token is a control directive ({{ if }}, {{ for }},
+// {{ else }}, {{ /if }} ...).
+static bool parserAtDirective(CxymlParser *p)
+{
+    switch (parserPeek(p).type) {
+        case CXYML_TOK_CTRL_FOR:
+        case CXYML_TOK_CTRL_END_FOR:
+        case CXYML_TOK_CTRL_IF:
+        case CXYML_TOK_CTRL_ELSE_IF:
+        case CXYML_TOK_CTRL_ELSE:
+        case CXYML_TOK_CTRL_END_IF:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Links `child` after `*tail` (or makes it the head) in a sibling list.
+static void appendChild(CxymlNode **head, CxymlNode **tail, CxymlNode *child)
+{
+    if (*tail) {
+        (*tail)->next = (AstNode *)child;
+        *tail         = child;
+    }
+    else {
+        *head = *tail = child;
+    }
+}
+
 // ============================================================================
 // Attribute parsing
 // ============================================================================
 
-//  attr  ::= IDENT ('=' (STRING | interp))?  |  interp
+// Parses one attribute inside a tag:
+//   attr ::= IDENT ('=' (STRING | interp))?  |  interp
+// An unnamed {{ expr }} gives name == NULL and interpExpr set; a name with
+// no value is a flag (value and interpExpr both NULL).  A quoted value is
+// kept as written (codegen escapes it and expands any {{ }} inside).
+// Returns the attribute, or NULL after reporting an error.
 static CxymlAttr *parseAttr(CxymlParser *p)
 {
     // Custom dynamic attribute: {{ expr }} without a name
@@ -190,13 +293,40 @@ static CxymlAttr *parseAttr(CxymlParser *p)
         attr->valueLoc   = valTok.loc;
     }
     else {
-        logError(p->L, &valTok.loc,
-                 "cxyml: expected string or '{{ expr }}' as attribute value",
-                 NULL);
-        return NULL;
+        return parserError(p, &valTok.loc,
+                           "cxyml: expected a quoted string or '{{{{ expr }}' "
+                           "as the value of '{s}'",
+                           (FormatArg[]){{.s = attr->name}});
     }
 
     return attr;
+}
+
+// Parses attributes up to the '>' or '/' that ends the tag.
+// Returns the first attribute (siblings via ->next), or NULL when there are
+// none or after an error (check p->failed).
+static CxymlAttr *parseAttrs(CxymlParser *p)
+{
+    CxymlAttr *head = NULL;
+    CxymlAttr *tail = NULL;
+
+    while (!parserCheck(p, CXYML_TOK_CLOSE) &&
+           !parserCheck(p, CXYML_TOK_SLASH) &&
+           parserCanContinue(p))
+    {
+        CxymlAttr *attr = parseAttr(p);
+        if (attr == NULL)
+            return NULL;
+
+        if (tail) {
+            tail->next = attr;
+            tail       = attr;
+        }
+        else {
+            head = tail = attr;
+        }
+    }
+    return head;
 }
 
 // ============================================================================
@@ -209,50 +339,40 @@ static CxymlNode *parseNode(CxymlParser *p, bool hasPrev);
 // Element parsing
 // ============================================================================
 
-//  insert_dir ::= '<@insert' attr* ( '/>' | '>' ( '</@insert>' )? )
+// Parses the rest of an <@insert ...> directive; the '<' and the name have
+// been consumed (openTok is the '<').
+//   insert ::= '<@insert' 'view' '=' interp ( '/>' | '>' ( '</@insert>' )? )
+// `view={{ expr }}` is the only attribute allowed.  A following closing tag
+// is consumed only when it is '</@insert>'.
+// Returns a CXYML_NODE_INSERT node, or NULL after reporting an error.
 static CxymlNode *parseInsertDirective(CxymlParser *p, CxymlToken openTok)
 {
-    // Parse attributes
-    CxymlAttr *attrHead = NULL;
-    CxymlAttr *attrTail = NULL;
+    CxymlAttr *attrs = parseAttrs(p);
+    if (p->failed)
+        return NULL;
 
-    while (!parserCheck(p, CXYML_TOK_CLOSE) &&
-           !parserCheck(p, CXYML_TOK_SLASH) &&
-           !parserCheck(p, CXYML_TOK_EOF) &&
-           !parserCheck(p, CXYML_TOK_ERROR))
-    {
-        CxymlAttr *attr = parseAttr(p);
-        if (attr == NULL)
-            return NULL;
-
-        if (attrTail) {
-            attrTail->next = attr;
-            attrTail       = attr;
-        }
-        else {
-            attrHead = attrTail = attr;
-        }
-    }
-
-    // Find the 'view' attribute
-    const char *viewExpr = NULL;
+    const char *viewExpr    = NULL;
     FileLoc     viewExprLoc = openTok.loc;
 
-    for (CxymlAttr *attr = attrHead; attr; attr = attr->next) {
-        if (strcmp(attr->name, "view") == 0) {
-            if (attr->interpExpr != NULL) {
-                viewExpr = attr->interpExpr;
-                viewExprLoc = attr->valueLoc;
-            }
-            break;
+    for (CxymlAttr *attr = attrs; attr; attr = attr->next) {
+        if (attr->name != NULL && strcmp(attr->name, "view") == 0 &&
+            attr->interpExpr != NULL && viewExpr == NULL)
+        {
+            viewExpr    = attr->interpExpr;
+            viewExprLoc = attr->valueLoc;
+            continue;
         }
+        const FileLoc *loc = attr->name ? &attr->nameLoc : &attr->valueLoc;
+        return parserError(p, loc,
+                           "cxyml: <@insert> takes only one attribute, "
+                           "'view={{{{ expr }}'",
+                           NULL);
     }
 
     if (viewExpr == NULL) {
-        logError(p->L, &openTok.loc,
-                 "cxyml: <@insert> requires a 'view={{ expr }}' attribute",
-                 NULL);
-        return NULL;
+        return parserError(p, &openTok.loc,
+                           "cxyml: <@insert> requires a 'view={{{{ expr }}' attribute",
+                           NULL);
     }
 
     // Self-closing: '/>'
@@ -261,20 +381,20 @@ static CxymlNode *parseInsertDirective(CxymlParser *p, CxymlToken openTok)
             return NULL;
     }
     else {
-        // Void or closed: '>'
         if (!parserExpect(p, CXYML_TOK_CLOSE, NULL))
             return NULL;
 
-        // Optional closing tag '</@insert>' if present
-        if (parserCheck(p, CXYML_TOK_OPEN) && cxymlLexerPeekChar(p->lexer) == '/') {
-            parserNext(p); // consume '<'
-            parserNext(p); // consume '/'
-            CxymlToken closingTag;
-            if (parserExpect(p, CXYML_TOK_IDENT, &closingTag)) {
-                const char *closingName = internToken(p, &closingTag);
-                if (strcmp(closingName, "@insert") == 0) {
-                    parserExpect(p, CXYML_TOK_CLOSE, NULL);
-                }
+        // Optional '</@insert>': consume it only when it really is one.
+        if (parserAtClosingTag(p)) {
+            const CxymlLexer *l = p->lexer;
+            if ((size_t)(l->end - l->cur) >= 8 &&
+                memcmp(l->cur, "/@insert", 8) == 0)
+            {
+                parserNext(p); // '<'
+                parserNext(p); // '/'
+                if (!parserExpect(p, CXYML_TOK_IDENT, NULL) ||
+                    !parserExpect(p, CXYML_TOK_CLOSE, NULL))
+                    return NULL;
             }
         }
     }
@@ -285,16 +405,25 @@ static CxymlNode *parseInsertDirective(CxymlParser *p, CxymlToken openTok)
     return node;
 }
 
-//  element ::= '<' IDENT attr* ( '/>' | '>' node* '</' IDENT '>' )
+// Parses an element starting at its '<'.
+//   element ::= '<' tag attr* ( '/>' | '>' node* '</' tag '>' )
+// A void tag (br, img, input, ...) ends at its '>' with no children.  The
+// content of <script> and <style> is read as raw text.  Inside <pre> and
+// <textarea> static text keeps its whitespace.  `<@id:tag>` sets actionId;
+// `<@insert>` is handed to parseInsertDirective.
+// Returns the element node, or NULL after reporting an error (a missing or
+// mismatched closing tag is an error).
 static CxymlNode *parseElement(CxymlParser *p)
 {
     CxymlToken openTok;
     if (!parserExpect(p, CXYML_TOK_OPEN, &openTok))
         return NULL;
 
-    // Skip comment tokens that slipped through - they have no effect
-    while (parserCheck(p, CXYML_TOK_COMMENT))
-        parserNext(p);
+    if (cxymlLexerPeekChar(p->lexer) == '/') {
+        return parserError(p, &openTok.loc,
+                           "cxyml: closing tag has no matching opening tag",
+                           NULL);
+    }
 
     CxymlToken tagTok;
     if (!parserExpect(p, CXYML_TOK_IDENT, &tagTok))
@@ -320,29 +449,9 @@ static CxymlNode *parseElement(CxymlParser *p)
     node->element.tag            = tag;
     node->element.actionId       = actionId;
     node->element.isComponent    = (tag[0] >= 'A' && tag[0] <= 'Z');
-
-    // Parse attributes
-    CxymlAttr *attrHead = NULL;
-    CxymlAttr *attrTail = NULL;
-
-    while (!parserCheck(p, CXYML_TOK_CLOSE) &&
-           !parserCheck(p, CXYML_TOK_SLASH) &&
-           !parserCheck(p, CXYML_TOK_EOF) &&
-           !parserCheck(p, CXYML_TOK_ERROR))
-    {
-        CxymlAttr *attr = parseAttr(p);
-        if (attr == NULL)
-            return NULL;
-
-        if (attrTail) {
-            attrTail->next = attr;
-            attrTail       = attr;
-        }
-        else {
-            attrHead = attrTail = attr;
-        }
-    }
-    node->element.attrs = attrHead;
+    node->element.attrs          = parseAttrs(p);
+    if (p->failed)
+        return NULL;
 
     // Self-closing:  '/>'
     if (parserMatch(p, CXYML_TOK_SLASH, NULL)) {
@@ -356,66 +465,93 @@ static CxymlNode *parseElement(CxymlParser *p)
     if (!parserExpect(p, CXYML_TOK_CLOSE, NULL))
         return NULL;
 
-    // Parse children until we hit '</'
+    bool builtin = !node->element.isComponent;
+
+    // Void element written without '/>': it has no children.  An explicit
+    // '</tag>' right after it (XHTML style, `<br></br>`) is accepted.
+    if (builtin && cxymlIsVoidTag(tag)) {
+        node->element.selfClosing = true;
+        if (parserAtClosingTag(p)) {
+            const CxymlLexer *l   = p->lexer;
+            size_t            len = strlen(rawTag);
+            if ((size_t)(l->end - l->cur) > len + 1 &&
+                strncmp(l->cur + 1, rawTag, len) == 0 &&
+                (l->cur[len + 1] == '>' || isAsciiSpace(l->cur[len + 1])))
+            {
+                parserNext(p); // '<'
+                parserNext(p); // '/'
+                if (!parserExpect(p, CXYML_TOK_IDENT, NULL) ||
+                    !parserExpect(p, CXYML_TOK_CLOSE, NULL))
+                    return NULL;
+            }
+        }
+        return node;
+    }
+
     CxymlNode *childHead = NULL;
     CxymlNode *childTail = NULL;
 
-    while (!parserCheck(p, CXYML_TOK_EOF) &&
-           !parserCheck(p, CXYML_TOK_ERROR))
-    {
-        CxymlToken peek = parserPeek(p);
-        if (peek.type == CXYML_TOK_OPEN) {
-            // After peeking OPEN, l->cur has advanced past '<'.
-            // Check the raw next character to distinguish closing tag from child.
-            if (cxymlLexerPeekChar(p->lexer) == '/') {
-                // This is '</tag>' - consume OPEN, SLASH, IDENT, CLOSE
-                parserNext(p); // consume OPEN
-                parserNext(p); // consume '/'
+    // <script> / <style>: the content is raw text up to the closing tag.
+    if (builtin && cxymlIsRawTextTag(tag)) {
+        CxymlToken raw = cxymlLexerRawText(p->lexer, tag);
+        if (raw.type == CXYML_TOK_ERROR) {
+            p->failed = true;
+            return NULL;
+        }
+        if (raw.len > 0) {
+            CxymlNode *text  = allocNode(p, CXYML_NODE_TEXT, raw.loc);
+            text->text.value = internToken(p, &raw);
+            appendChild(&childHead, &childTail, text);
+        }
+    }
 
-                CxymlToken closingTag;
-                if (!parserExpect(p, CXYML_TOK_IDENT, &closingTag))
-                    return NULL;
+    bool preformatted = builtin && cxymlIsPreformattedTag(tag);
+    if (preformatted)
+        p->preserveWs++;
 
-                const char *closingName = internToken(p, &closingTag);
-                if (closingName != rawTag && closingName != tag) {
-                    logError(p->L, &closingTag.loc,
-                             "cxyml: mismatched closing tag: expected '</{s}>' but found '</{s}>'",
-                             (FormatArg[]){{.s = rawTag}, {.s = closingName}});
-                    return NULL;
-                }
+    bool closed = false;
+    while (parserCanContinue(p)) {
+        if (parserAtClosingTag(p)) {
+            // '</tag>' - consume OPEN, SLASH, IDENT, CLOSE
+            parserNext(p); // consume OPEN
+            parserNext(p); // consume '/'
 
-                if (!parserExpect(p, CXYML_TOK_CLOSE, NULL))
-                    return NULL;
+            CxymlToken closingTag;
+            if (!parserExpect(p, CXYML_TOK_IDENT, &closingTag))
+                break;
 
-                break; // closing tag consumed - done with children
+            const char *closingName = internToken(p, &closingTag);
+            if (closingName != rawTag && closingName != tag) {
+                parserError(p, &closingTag.loc,
+                            "cxyml: mismatched closing tag: expected '</{s}>' but found '</{s}>'",
+                            (FormatArg[]){{.s = rawTag}, {.s = closingName}});
+                break;
             }
 
-            // Child element
-            CxymlNode *child = parseElement(p);
-            if (child == NULL)
-                return NULL;
+            if (!parserExpect(p, CXYML_TOK_CLOSE, NULL))
+                break;
 
-            if (childTail) {
-                childTail->next = (AstNode *)child;
-                childTail       = child;
-            }
-            else {
-                childHead = childTail = child;
-            }
-            continue;
+            closed = true;
+            break;
         }
 
         CxymlNode *child = parseNode(p, childTail != NULL);
         if (child == NULL)
-            continue; // discarded node (whitespace-only text, comment, EOF) - keep scanning
+            continue; // discarded node (whitespace-only text, comment) or error
 
-        if (childTail) {
-            childTail->next = (AstNode *)child;
-            childTail       = child;
+        appendChild(&childHead, &childTail, child);
+    }
+
+    if (preformatted)
+        p->preserveWs--;
+
+    if (!closed) {
+        if (!p->failed) {
+            parserError(p, &openTok.loc,
+                        "cxyml: <{s}> is not closed; expected '</{s}>'",
+                        (FormatArg[]){{.s = rawTag}, {.s = rawTag}});
         }
-        else {
-            childHead = childTail = child;
-        }
+        return NULL;
     }
 
     node->element.children = childHead;
@@ -426,18 +562,34 @@ static CxymlNode *parseElement(CxymlParser *p)
 // Text / interpolation node parsing
 // ============================================================================
 
+// Parses a TEXT token into a text node.
+//
+// hasPrev – the text follows a sibling in the same body; its leading space
+//           is then kept (inline content), else trimmed (indentation).
+// Whitespace is folded to single spaces.  A trailing space is kept before
+// an interpolation or an opening tag, and before a control directive when
+// that space is on the same line ("Spent {{ if x }}$5{{ /if }}").
+// Inside <pre>/<textarea> the text is kept exactly as written.
+// Returns the node, or NULL when the text folds to nothing.
 static CxymlNode *parseTextNode(CxymlParser *p, bool hasPrev)
 {
-    CxymlToken  tok  = parserNext(p);
+    CxymlToken tok = parserNext(p);
+
+    if (p->preserveWs > 0) {
+        CxymlNode *node  = allocNode(p, CXYML_NODE_TEXT, tok.loc);
+        node->text.value = internToken(p, &tok);
+        return node;
+    }
+
     // Preserve trailing space when the next token is an interpolation or a
     // child opening tag so that "Built with <a>Cxy</a> and" renders with
     // spaces on both sides and not "withCxy".  A closing tag '</' ends the
     // parent element, so surrounding whitespace is trimmed there.
-    // After peeking OPEN the lexer has advanced past '<', so the raw next
-    // character tells us whether it is a closing tag.
-    bool nextIsOpen = parserCheck(p, CXYML_TOK_OPEN) &&
-                      cxymlLexerPeekChar(p->lexer) != '/';
-    bool trimTrailing = !parserCheck(p, CXYML_TOK_INTERP_EXPR) && !nextIsOpen;
+    bool nextIsOpen   = parserCheck(p, CXYML_TOK_OPEN) && !parserAtClosingTag(p);
+    bool nextIsInterp = parserCheck(p, CXYML_TOK_INTERP_EXPR);
+    bool inlineSpace  = endsWithInlineSpace(tok.start, tok.len) &&
+                        parserAtDirective(p);
+    bool trimTrailing = !nextIsInterp && !nextIsOpen && !inlineSpace;
     // Leading space is only meaningful when the text follows a sibling node
     // (inline content); at the start of a body it is just indentation.
     bool trimLeading = !hasPrev;
@@ -445,10 +597,10 @@ static CxymlNode *parseTextNode(CxymlParser *p, bool hasPrev)
         normaliseText(p, tok.start, tok.len, trimLeading, trimTrailing);
 
     // Whitespace-only text: keep as a single space when sitting between inline
-    // content (next token is an interpolation), e.g. "{{ a }} {{ b }}" must
-    // emit a space between the two expressions.  Otherwise discard it.
+    // content, e.g. "{{ a }} {{ b }}" or "{{ a }} {{ if b }}" must emit a
+    // space.  Otherwise discard it.
     if (normalised[0] == '\0') {
-        if (parserCheck(p, CXYML_TOK_INTERP_EXPR))
+        if (nextIsInterp || (hasPrev && inlineSpace))
             normalised = makeStringSized(p->strings, " ", 1);
         else
             return NULL;
@@ -459,6 +611,8 @@ static CxymlNode *parseTextNode(CxymlParser *p, bool hasPrev)
     return node;
 }
 
+// Parses an INTERP_EXPR token into an interpolation node holding the raw
+// expression text.  Returns the node.
 static CxymlNode *parseInterpNode(CxymlParser *p)
 {
     CxymlToken tok = parserNext(p); // CXYML_TOK_INTERP_EXPR
@@ -470,51 +624,65 @@ static CxymlNode *parseInterpNode(CxymlParser *p)
 
 // ============================================================================
 // Helper: collect sibling nodes into a linked list until a stop condition.
-//
-// Reads nodes via parseNode() and links them via ->next.
-// Returns the head of the list (or NULL if no nodes were collected).
-// Does NOT consume the stopping token — the caller must do that.
 // ============================================================================
 
 // Stop-condition callback: returns true when the current peek token should
 // terminate the body collection loop.
 typedef bool (*BodyStopFn)(CxymlParser *p);
 
+// Parses nodes until `shouldStop` is true, a closing tag '</' is next, the
+// input ends or an error is reported.  Does NOT consume the stopping token.
+// Returns the first node (siblings via ->next), or NULL for an empty body.
 static CxymlNode *parseBody(CxymlParser *p, BodyStopFn shouldStop)
 {
     CxymlNode *head = NULL;
     CxymlNode *tail = NULL;
 
-    while (!shouldStop(p) &&
-           !parserCheck(p, CXYML_TOK_EOF) &&
-           !parserCheck(p, CXYML_TOK_ERROR))
-    {
+    while (!shouldStop(p) && !parserAtClosingTag(p) && parserCanContinue(p)) {
         CxymlNode *child = parseNode(p, tail != NULL);
         if (child == NULL)
             continue;
-
-        if (tail) {
-            tail->next = (AstNode *)child;
-            tail       = child;
-        }
-        else {
-            head = tail = child;
-        }
+        appendChild(&head, &tail, child);
     }
 
     return head;
+}
+
+// Requires the token that closes a directive (`endType`).  When something
+// else is next, reports that the directive opened at `openLoc` is not
+// closed, naming what was found instead.  Returns true when it matched.
+static bool expectDirectiveEnd(CxymlParser    *p,
+                               CxymlTokenType  endType,
+                               const char     *directive,
+                               const FileLoc  *openLoc)
+{
+    if (p->failed)
+        return false;
+    if (parserMatch(p, endType, NULL))
+        return true;
+
+    const char *found = parserAtClosingTag(p) ? "a closing tag"
+                                              : cxymlTokenName(parserPeek(p).type);
+    parserError(p, openLoc,
+                "cxyml: {s} is not closed: expected {s} before {s}",
+                (FormatArg[]){{.s = directive},
+                              {.s = cxymlTokenName(endType)},
+                              {.s = found}});
+    return false;
 }
 
 // ============================================================================
 // For directive   {{ for var in expr }} … {{ /for }}
 // ============================================================================
 
+// Body stop condition for a for loop: {{ /for }}.
 static bool stopAtEndFor(CxymlParser *p)
 {
     return parserCheck(p, CXYML_TOK_CTRL_END_FOR);
 }
 
-//  for_dir ::= CTRL_FOR IDENT IN INTERP_EXPR body CTRL_END_FOR
+// Parses {{ for var in expr }} body {{ /for }}; the next token is CTRL_FOR.
+// Returns a CXYML_NODE_FOR node, or NULL after reporting an error.
 static CxymlNode *parseForDirective(CxymlParser *p)
 {
     CxymlToken forTok;
@@ -538,7 +706,7 @@ static CxymlNode *parseForDirective(CxymlParser *p)
     // Body nodes until {{ /for }}
     CxymlNode *body = parseBody(p, stopAtEndFor);
 
-    if (!parserExpect(p, CXYML_TOK_CTRL_END_FOR, NULL))
+    if (!expectDirectiveEnd(p, CXYML_TOK_CTRL_END_FOR, "'{{ for }}'", &forTok.loc))
         return NULL;
 
     CxymlNode *node          = allocNode(p, CXYML_NODE_FOR, forTok.loc);
@@ -552,7 +720,7 @@ static CxymlNode *parseForDirective(CxymlParser *p)
 // ============================================================================
 // If directive   {{ if cond }} … {{ else if cond }} … {{ else }} … {{ /if }}
 //
-// parseIfDirective() handles all three branch kinds:
+// parseIfBranchDirective() handles all three branch kinds:
 //
 //   CTRL_IF       → condition from token payload, recurse for else chain
 //   CTRL_ELSE_IF  → same
@@ -562,7 +730,7 @@ static CxymlNode *parseForDirective(CxymlParser *p)
 // linked list of CXYML_NODE_IF nodes via the elseNode pointer.
 // ============================================================================
 
-// Returns true when the current token should end an if-branch body.
+// Body stop condition for an if / else-if branch.
 static bool stopAtIfBranch(CxymlParser *p)
 {
     return parserCheck(p, CXYML_TOK_CTRL_ELSE_IF) ||
@@ -570,20 +738,26 @@ static bool stopAtIfBranch(CxymlParser *p)
            parserCheck(p, CXYML_TOK_CTRL_END_IF);
 }
 
-// Returns true when the current token should end an else body.
+// Body stop condition for an else branch.
 static bool stopAtEndIf(CxymlParser *p)
 {
     return parserCheck(p, CXYML_TOK_CTRL_END_IF);
 }
 
 // Forward declaration so parseIfBranchDirective can call itself recursively.
-static CxymlNode *parseIfBranchDirective(CxymlParser *p);
+static CxymlNode *parseIfBranchDirective(CxymlParser *p, const FileLoc *ifLoc);
 
-// Parse a single if/else-if/else branch plus any following branches.
-// On entry, the next token is CTRL_IF, CTRL_ELSE_IF, or CTRL_ELSE.
-static CxymlNode *parseIfBranchDirective(CxymlParser *p)
+// Parses one if / else-if / else branch plus any following branches; the
+// next token is CTRL_IF, CTRL_ELSE_IF or CTRL_ELSE.  `ifLoc` is the
+// location of the opening {{ if }} (NULL for the {{ if }} itself), used to
+// report a missing {{ /if }}.
+// Returns a CXYML_NODE_IF node (next branch via ifNode.elseNode), or NULL
+// after reporting an error.
+static CxymlNode *parseIfBranchDirective(CxymlParser *p, const FileLoc *ifLoc)
 {
     CxymlToken tok = parserNext(p); // consume CTRL_IF / CTRL_ELSE_IF / CTRL_ELSE
+    if (ifLoc == NULL)
+        ifLoc = &tok.loc;
 
     // Extract condition from token payload (CTRL_ELSE has none)
     const char *condition = NULL;
@@ -591,10 +765,9 @@ static CxymlNode *parseIfBranchDirective(CxymlParser *p)
 
     if (tok.type == CXYML_TOK_CTRL_IF || tok.type == CXYML_TOK_CTRL_ELSE_IF) {
         if (tok.len == 0) {
-            logError(p->L, &tok.loc,
-                     "cxyml: empty condition in '{{ if }}' / '{{ else if }}'",
-                     NULL);
-            return NULL;
+            return parserError(p, &tok.loc,
+                               "cxyml: empty condition in '{{{{ if }}' / '{{{{ else if }}'",
+                               NULL);
         }
         condition = internToken(p, &tok);
         condLoc   = tok.loc;
@@ -604,6 +777,8 @@ static CxymlNode *parseIfBranchDirective(CxymlParser *p)
     BodyStopFn stopFn = (tok.type == CXYML_TOK_CTRL_ELSE) ? stopAtEndIf
                                                            : stopAtIfBranch;
     CxymlNode *body = parseBody(p, stopFn);
+    if (p->failed)
+        return NULL;
 
     // Build the node before recursing so its address is stable.
     CxymlNode *node         = allocNode(p, CXYML_NODE_IF, tok.loc);
@@ -613,38 +788,30 @@ static CxymlNode *parseIfBranchDirective(CxymlParser *p)
     node->ifNode.elseNode   = NULL;
 
     // Recurse into the next branch or consume the closing {{ /if }}.
-    if (tok.type != CXYML_TOK_CTRL_ELSE) {
-        if (parserCheck(p, CXYML_TOK_CTRL_ELSE_IF)) {
-            node->ifNode.elseNode = parseIfBranchDirective(p);
-        }
-        else if (parserCheck(p, CXYML_TOK_CTRL_ELSE)) {
-            node->ifNode.elseNode = parseIfBranchDirective(p);
-        }
-        else {
-            // No else branch — consume {{ /if }}
-            if (!parserExpect(p, CXYML_TOK_CTRL_END_IF, NULL))
-                return NULL;
-        }
-    }
-    else {
-        // This IS the else branch — consume {{ /if }}
-        if (!parserExpect(p, CXYML_TOK_CTRL_END_IF, NULL))
+    if (tok.type != CXYML_TOK_CTRL_ELSE &&
+        (parserCheck(p, CXYML_TOK_CTRL_ELSE_IF) || parserCheck(p, CXYML_TOK_CTRL_ELSE)))
+    {
+        node->ifNode.elseNode = parseIfBranchDirective(p, ifLoc);
+        if (node->ifNode.elseNode == NULL)
             return NULL;
+    }
+    else if (!expectDirectiveEnd(p, CXYML_TOK_CTRL_END_IF, "'{{ if }}'", ifLoc)) {
+        return NULL;
     }
 
     return node;
-}
-
-// Public entry called from parseNode() when CTRL_IF is seen.
-static CxymlNode *parseIfDirective(CxymlParser *p)
-{
-    return parseIfBranchDirective(p);
 }
 
 // ============================================================================
 // Top-level node dispatch
 // ============================================================================
 
+// Parses the next node of any kind.
+//
+// hasPrev – a sibling precedes it in the same body (see parseTextNode).
+// Returns the node; NULL for something that produces no node (a comment,
+// whitespace-only text, the end of input) or after reporting an error
+// (check p->failed).
 static CxymlNode *parseNode(CxymlParser *p, bool hasPrev)
 {
     CxymlToken peek = parserPeek(p);
@@ -676,34 +843,32 @@ static CxymlNode *parseNode(CxymlParser *p, bool hasPrev)
             return parseForDirective(p);
 
         case CXYML_TOK_CTRL_IF:
-            return parseIfDirective(p);
+            return parseIfBranchDirective(p, NULL);
 
         // These close their parent directive's body — never consumed here.
-        // They would only reach parseNode() if they appear at the document
-        // root or inside an element where they don't belong.  Log an error,
-        // consume the token to avoid an infinite loop, and return NULL.
+        // They only reach parseNode() at the document root or inside an
+        // element where they don't belong.
         case CXYML_TOK_CTRL_ELSE_IF:
         case CXYML_TOK_CTRL_ELSE:
         case CXYML_TOK_CTRL_END_IF:
         case CXYML_TOK_CTRL_END_FOR:
-            logError(p->L, &peek.loc,
-                     "cxyml: unexpected '{s}' directive outside a directive body",
-                     (FormatArg[]){{.s = peek.type == CXYML_TOK_CTRL_ELSE_IF  ? "else if"
-                                       : peek.type == CXYML_TOK_CTRL_ELSE     ? "else"
-                                       : peek.type == CXYML_TOK_CTRL_END_IF   ? "/if"
-                                                                               : "/for"}});
-            parserNext(p); // consume to avoid infinite loop
-            return NULL;
+            parserNext(p);
+            return parserError(p, &peek.loc,
+                               "cxyml: {s} without a matching opening directive",
+                               (FormatArg[]){{.s = cxymlTokenName(peek.type)}});
 
         case CXYML_TOK_EOF:
             return NULL;
 
-        default:
-            logError(p->L, &peek.loc,
-                     "cxyml: unexpected token in content",
-                     NULL);
-            parserNext(p); // consume so we don't loop forever
+        case CXYML_TOK_ERROR:
+            p->failed = true; // already logged by the lexer
             return NULL;
+
+        default:
+            parserNext(p);
+            return parserError(p, &peek.loc,
+                               "cxyml: unexpected {s} in content",
+                               (FormatArg[]){{.s = cxymlTokenName(peek.type)}});
     }
 }
 
@@ -711,9 +876,15 @@ static CxymlNode *parseNode(CxymlParser *p, bool hasPrev)
 // Public API
 // ============================================================================
 
-// Parse a complete markup document and return the first root node.
-// Multiple root nodes are linked via ->next.
-// Returns NULL only on a hard error (error token with no progress possible).
+// Parses a complete markup document.
+//
+// lexer   – initialised over the markup (cxymlLexerInit)
+// pool    – allocations for nodes, attributes and scratch text
+// strings – pool for interned strings (all strings kept in the tree)
+// L       – log for diagnostics
+// Returns the first root node (siblings via ->next), or NULL for empty
+// markup or after an error (already logged).  The source buffer is not
+// referenced by the tree and may be freed afterwards.
 CxymlNode *cxymlParse(CxymlLexer *lexer,
                       MemPool    *pool,
                       StrPool    *strings,
@@ -724,21 +895,12 @@ CxymlNode *cxymlParse(CxymlLexer *lexer,
     CxymlNode *head = NULL;
     CxymlNode *tail = NULL;
 
-    while (!parserCheck(p, CXYML_TOK_EOF) &&
-           !parserCheck(p, CXYML_TOK_ERROR))
-    {
+    while (parserCanContinue(p)) {
         CxymlNode *node = parseNode(p, tail != NULL);
         if (node == NULL)
             continue; // whitespace-only text or comment - skip
-
-        if (tail) {
-            tail->next = (AstNode *)node;
-            tail       = node;
-        }
-        else {
-            head = tail = node;
-        }
+        appendChild(&head, &tail, node);
     }
 
-    return head;
+    return p->failed ? NULL : head;
 }

@@ -132,7 +132,7 @@ pub class BlogPage: View {
 
                             <PostCard
                                 title="Interpolation and Expressions"
-                                excerpt="Using {{ }} to embed live Cxy expressions inside your markup."
+                                excerpt={{ "Using {{ }} to embed live Cxy expressions inside your markup." }}
                                 tag="Deep Dive"
                                 href="/posts/interpolation" />
                         </div>

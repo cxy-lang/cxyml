@@ -3,7 +3,7 @@
 ## Overview
 
 Cxyml is a compile-time plugin for the Cxy language that enables **React-like server-side rendering (SSR)**. 
-Components are Cxy classes that extend `View` and implement a `render` method. The `cxyml.render!` plugin 
+Components are Cxy classes that extend `View` and implement a `render` method. The `cxyml::render` plugin 
 action transforms XML-like markup declared inside `render` into efficient Cxy code that writes HTML directly 
 to an `OutputStream`.
 
@@ -69,7 +69,9 @@ pub class AppShell: View {
 
 ### Passing Props
 
-Props are passed as attributes on the component tag. The plugin maps them to constructor arguments:
+Props are passed as attributes on the component tag. The plugin passes their values to the constructor as
+positional arguments, in the order written; the attribute names are ignored. Flag attributes, unnamed `{{ }}`
+attributes, `{{ }}` inside a quoted value, and children are compile errors on a component:
 
 ```xml
 <MyPage title={{ pageTitle }} subtitle="A static subtitle" />
@@ -78,7 +80,8 @@ Props are passed as attributes on the component tag. The plugin maps them to con
 Generates:
 
 ```cxy
-var _cxyml1 = MyPage(pageTitle, "A static subtitle".S)
+var _cxyml1 = MyPage(pageTitle, "A static subtitle")
+_cxyml1.setParent(this)
 _cxyml1.render(os)
 ```
 
@@ -87,6 +90,10 @@ _cxyml1.render(os)
 ## Plugin Architecture
 
 ### Plugin State
+
+> The C excerpts in this section show the design; `src/plugin/state.h` and `src/plugin/index.c` are the
+> reference (for example the cache entry is `CxymlCachedFile {path, mtime, tree}` and the buffer read from a
+> file is freed after parsing).
 
 The plugin maintains a custom state object across all action invocations. This is initialised
 once in `pluginInit` and retrieved in every action via `pluginState()`.
@@ -228,72 +235,29 @@ static CxymlNode *getCachedFile(CxyPluginContext *ctx,
 
 ### Action: `render`
 
-**Signature:** `cxyml::render(markup)`
+**Signature:** `cxyml::render(markup)` or `cxyml::render(stream, markup)`
 
 **Purpose:** Parse markup and generate code that writes HTML to the output stream,
 inlined into the enclosing `render` method.
 
 **Why no environment tuple?**
 The action runs at **parse time** — before CXY's semantic analysis resolves any
-references. There is therefore no point asking for resolved `this` or `os` nodes;
-they do not exist yet. Instead the plugin emits an unresolved `os` identifier and
-CXY's semantic pass resolves it from the enclosing `render(os: &OutputStream)` scope,
-exactly as it would for any hand-written reference to `os`.
+references. Instead the plugin emits an unresolved `os` identifier (or the given
+`stream`) and CXY's semantic pass resolves it from the enclosing scope, exactly as
+it would for any hand-written reference to `os`.
 
-**Markup Argument:**
-- A string literal containing inline markup, **or**
-- A string literal whose value ends in `.cxyml` — loaded from disk and cached
+**Arguments:**
+- `stream` (optional, first): an Identifier or Path; anything else is an error, since it is
+  cloned into every write.
+- `markup`: a string literal containing inline markup, **or** a string literal that ends in
+  `.cxyml` and has no `<`, `{` or line break — a file path, resolved against the **directory**
+  of the calling source file and parsed once per compiler run (see File Loading).
 
-**Returns:** A linked list of `AstNode` statements that write to `os`.
+**Returns:** a `BlockStmt` holding the generated statements (CXY replaces the action
+call with one node, so the chain is wrapped). Empty markup, or markup that fails to
+parse or generate (errors already logged), gives a `noop` node instead.
 
-**Full Implementation:**
-
-```c
-static AstNode *cxymlRender(CxyPluginContext *ctx,
-                            const AstNode    *node,
-                            AstNode          *args)
-{
-    // 1. Retrieve plugin state
-    CxymlState *state = (CxymlState *)cxyPluginState(ctx);
-
-    // 2. Build an unresolved `os` identifier.
-    //    CXY's semantic pass resolves it from the enclosing render() scope.
-    AstNode *osRef = makeIdentifier(ctx->pool, &node->loc,
-                                    makeString(ctx->strings, "os"),
-                                    0, NULL, NULL);
-
-    // 3. Get the markup argument
-    CXY_REQUIRED_ARG(ctx->L, markupArg, args, &node->loc);
-
-    if (!nodeIs(markupArg, StringLit)) {
-        logError(ctx->L, &markupArg->loc,
-                 "cxyml::render: expected a string literal or file path", NULL);
-        return NULL;
-    }
-
-    const char *markup = markupArg->stringLiteral.value;
-    CxymlNode  *tree   = NULL;
-
-    // 4. Dispatch: file path or inline string?
-    if (isFilePath(markup)) {
-        // Resolve path relative to the current source file and use file cache
-        const char *resolved = joinPath(ctx->strings, node->loc.fileName, markup);
-        tree = getCachedFile(ctx, state, resolved, &node->loc);
-    } else {
-        // Inline string — origin tracks back to the call-site FileLoc so
-        // error locations point at the correct line/col in the .cxy source
-        FileLoc origin = node->loc;
-        cxymlLexerInit(&state->lexer, markup, strlen(markup), &origin, ctx->L);
-        tree = cxymlParse(&state->lexer, ctx->pool, ctx->strings, ctx->L);
-    }
-
-    if (tree == NULL)
-        return NULL;   // errors already logged
-
-    // 5. Generate AST nodes from the parse tree
-    return cxymlGenerate(ctx, tree, osRef);
-}
-```
+The implementation is `cxymlRender` in `src/plugin/index.c`.
 
 ---
 
@@ -343,34 +307,17 @@ Uppercase tags instantiate the component class and call its `render` method:
 **Generated:**
 ```cxy
 {
-    var _cxyml0 = MyComponent("Hello".S)
+    var _cxyml0 = MyComponent("Hello")
+    _cxyml0.setParent(this)
     _cxyml0.render(os)
 }
 ```
 
 ### Mixed Example
 
-**Input:**
-```xml
-<Div class="page">
-    <H1>{{ _title }}</H1>
-    <ImportedComponent props={{ someValue }} />
-</Div>
-```
-
-**Generated:**
-```cxy
-{
-    var _cxyml0 = Div()
-    _cxyml0.setClass("page".S)
-    _cxyml0.render(os)
-}
-// Wait - see note below on render ordering
-```
-
-> **Note on render ordering:** Because custom components control their own rendering, 
-> the plugin must generate an **inline rendering order** rather than a tree. See the 
-> Inline Rendering section below.
+Built-in elements and components mix freely; the plugin writes everything in document order (see Inline
+Rendering below). A component's markup is its own `render`, so `<Div class="page">` is just a call
+`Div("page")` and children inside a component tag are a compile error.
 
 ---
 
@@ -390,18 +337,16 @@ Unlike a build-then-render approach, Cxyml generates code that writes to the str
 
 **Generated (inline, stream order):**
 ```cxy
-os << "<div class=\"page\">"
-os << "<h1>"
-os << _title
+var _xmlStream = cxymlOutputStream(os)
+os << "<div class=\"page\"><h1>"
+_xmlStream << _title
 os << "</h1>"
 {
     var _cxyml0 = MyWidget(count)
+    _cxyml0.setParent(this)
     _cxyml0.render(os)
 }
-os << "<p>"
-os << "Footer text"
-os << "</p>"
-os << "</div>"
+os << "<p>Footer text</p></div>"
 ```
 
 ### Why Inline Rendering?
@@ -438,13 +383,12 @@ Markup text:  "Hello {{ user.getName() }}, you have {{ count + 1 }} messages"
 
 **Generated:**
 ```cxy
-os << "<p>"
-os << "Hello "
-os << name
+var _xmlStream = cxymlOutputStream(os)   // once per render, when there is dynamic content
+os << "<p>Hello "                        // static runs are folded into one write
+_xmlStream << name                       // escaped
 os << ", you are "
-os << age
-os << " years old!"
-os << "</p>"
+_xmlStream << age
+os << " years old!</p>"
 ```
 
 ### Attribute Interpolation
@@ -457,9 +401,9 @@ os << "</p>"
 **Generated:**
 ```cxy
 os << "<div id=\""
-os << elementId
+_xmlStream << elementId
 os << "\" class=\""
-os << baseClass
+_xmlStream << baseClass
 os << "\">"
 ```
 
@@ -517,25 +461,31 @@ AstNode *parseInterpolation(CxyPluginContext *ctx,
 
 | Syntax | Example | Generated |
 |--------|---------|-----------|
-| Static string | `class="btn"` | `os << " class=\"btn\""` |
-| Interpolated | `class={{ cls }}` | `os << cls` |
-| Boolean flag | `disabled` | `os << " disabled"` |
+| Static string | `class="btn"` | folded into `os << "... class=\"btn\""`; a `"` in the value becomes `&quot;` |
+| Quoted with interpolation | `class="btn {{ cls }}"` | static parts folded, `_xmlStream << cls` between |
+| Interpolated | `class={{ cls }}` | `os << " class=\""`, `_xmlStream << cls`, `os << "\""` |
+| Boolean flag | `disabled` | folded `" disabled"` |
+| Unnamed | `{{ expr }}` | `cxymlRenderAttribute(os, _xmlStream, expr)` (src/view.cxy `renderAttribute`) |
+
+A dynamic value on an `on*` attribute is a compile error.
 
 ### Special Attributes: `id` and `class`
 
-Since these are the most common, the plugin generates optimized code:
+For **built-in elements** (lowercase): written directly into the HTML string like any attribute.
 
-For **built-in elements** (lowercase): written directly into the HTML string.
-
-For **custom components** (uppercase): mapped to `setId()` / `setClass()` before `render()` is called.
+For **custom components** (uppercase): no special handling; like every attribute they are positional
+constructor arguments. (Mapping them to `setId()` / `setClass()` was planned but not built.)
 
 ### Text Content
 
 ```xml
-<p>Static text</p>                    → os << "Static text"
-<p>Hello {{ name }}</p>               → os << "Hello " then os << name
-<p>{{ greeting }}, {{ name }}!</p>    → os << greeting, os << ", ", os << name, os << "!"
+<p>Static text</p>                    → os << "<p>Static text</p>"
+<p>Hello {{ name }}</p>               → os << "<p>Hello ", _xmlStream << name, os << "</p>"
+<p>{{ greeting }}, {{ name }}!</p>    → _xmlStream << greeting, os << ", ", _xmlStream << name, os << "!</p>"
 ```
+
+`<script>` and `<style>` content is raw text (copied as written, no interpolation). Inside
+`<pre>` and `<textarea>` static text keeps its whitespace.
 
 ### Comments
 
@@ -547,9 +497,12 @@ Comments are stripped during lexing. They produce no generated code.
 
 ### Whitespace Rules
 
-1. Trim leading/trailing whitespace from text nodes
-2. Collapse internal whitespace sequences to a single space
-3. Discard whitespace-only text nodes between elements
+1. Collapse internal whitespace sequences to a single space
+2. Trim leading whitespace at the start of a body and any whitespace that starts with a line break (indentation)
+3. Keep one trailing space before an interpolation or an opening tag, and before a directive when the space is
+   on the same line
+4. Discard whitespace-only text nodes between elements
+5. None of this applies inside `<pre>`, `<textarea>`, `<script>` and `<style>`
 
 ---
 
@@ -564,7 +517,7 @@ the markup came from an inline string or an external file.
 When the markup is an inline string literal inside a `.cxy` source file:
 
 ```cxy
-cxyml.render!((this, os), """
+cxyml::render("""
     <div class="page">
         <h1>{{ _title }}</h1>
     </div>
@@ -612,7 +565,7 @@ the exact position inside the originating `.cxy` source file.
 When the markup argument is a file path:
 
 ```cxy
-cxyml.render!((this, os), "templates/dashboard.cxyml")
+cxyml::render("templates/dashboard.cxyml")
 ```
 
 The plugin opens and reads the file, then initialises the lexer with a fresh
@@ -824,9 +777,11 @@ AstNode *generateCustomComponent(CxyPluginContext *ctx, CxymlNode *node,
 ### Plugin Reports: Markup Syntax Errors
 
 ```
-error: Unclosed tag at line 4, column 5
-    <Div class="page"
-    ^
+error: cxyml: <div> is not closed; expected '</div>'
+```
+
+```
+error: cxyml: '{{ if }}' is not closed: expected '{{ /if }}' before a closing tag
 ```
 
 ```
@@ -859,12 +814,13 @@ error: Cannot find value `UnknownWidget` in this scope
 When the markup argument ends in `.cxyml`, the plugin reads the file from disk:
 
 ```cxy
-cxyml.render!((this, os), "templates/homepage.cxyml")
+cxyml::render("templates/homepage.cxyml")
 ```
 
 **Resolution:** Relative to the current source file's directory.
 
-**Caching:** Parsed files are cached by path and mtime. Recompilation only occurs if the file changes.
+**Caching:** Parsed files are cached by path and mtime in the plugin state, which lives for one compiler
+run: a file used by several render calls in that run is read and parsed once. Nothing is kept between runs.
 
 ---
 
@@ -961,7 +917,7 @@ func handleHome(req: Request, res: Response): void {
 
 **Done when:**
 ```cxy
-cxyml.render!((this, os), "<div><h1>Hello</h1></div>")
+cxyml::render("<div><h1>Hello</h1></div>")
 ```
 works and outputs `<div><h1>Hello</h1></div>` to `os`.
 
@@ -974,7 +930,7 @@ works and outputs `<div><h1>Hello</h1></div>` to `os`.
 
 **Done when:**
 ```cxy
-cxyml.render!((this, os), "<h1>Hello {{ _name }}</h1>")
+cxyml::render("<h1>Hello {{ _name }}</h1>")
 ```
 writes `<h1>Hello Alice</h1>` at runtime.
 
@@ -1000,29 +956,39 @@ writes `<h1>Hello Alice</h1>` at runtime.
   components) that expand into multiple statements still require fresh
   allocations, but leaf nodes are the majority and stand to benefit most.
 
-### Phase 5: Advanced Features (Future)
-- Conditional rendering: `<div if={{ isLoggedIn }}>`
-- Loop rendering: `<li for={{ item in items }}>{{ item }}</li>`
-- Slot/children composition
+### Phase 5: Advanced Features
+- Conditional rendering and loops: built as `{{ if }}` / `{{ else if }}` / `{{ else }}` / `{{ /if }}` and
+  `{{ for x in xs }}` / `{{ /for }}` directives, not as `if=` / `for=` attributes.
+- `<@insert view={{ v }} />` renders an existing view; `<@id:tag>` calls `this.action("id", "tag")`.
+- Slot/children composition: **not built**. Children of a component are a compile error.
 
 ---
 
 ## Appendix: Grammar (EBNF)
 
 ```ebnf
-document    ::= node*
-node        ::= element | text | interpolation
-element     ::= self_closing | open_element
-self_closing ::= '<' IDENT attr* '/>'
-open_element ::= '<' IDENT attr* '>' node* '</' IDENT '>'
-attr        ::= IDENT '=' (STRING | interpolation) | IDENT
-text        ::= TEXT+
-interpolation ::= '{{' RAW_EXPR '}}'
+document     ::= node*
+node         ::= element | insert | text | interp | for_dir | if_dir
+element      ::= '<' tag attr* '/>'
+               | '<' VOID_TAG attr* '>'
+               | '<' RAW_TAG attr* '>' RAW_TEXT '</' RAW_TAG '>'
+               | '<' tag attr* '>' node* '</' tag '>'
+tag          ::= IDENT | '@' IDENT ':' IDENT          (action hook)
+insert       ::= '<@insert' 'view' '=' interp ( '/>' | '>' ( '</@insert>' )? )
+attr         ::= IDENT ( '=' ( STRING | interp ) )? | interp
+text         ::= TEXT
+interp       ::= '{{' RAW_EXPR '}}'
+for_dir      ::= '{{' 'for' IDENT 'in' RAW_EXPR '}}' node* '{{' '/for' '}}'
+if_dir       ::= '{{' 'if' RAW_EXPR '}}' node* else_chain '{{' '/if' '}}'
+else_chain   ::= ( '{{' 'else' 'if' RAW_EXPR '}}' node* else_chain )?
+               | ( '{{' 'else' '}}' node* )?
+VOID_TAG     ::= area | base | br | col | embed | hr | img | input | link | meta | param | source | track | wbr
+RAW_TAG      ::= script | style
 ```
 
 ---
 
-**Status:** Design Draft v2  
+**Status:** Design Draft v2 (sections above updated to match the code; the code in src/plugin is the reference)  
 **Model:** React-like SSR with compile-time markup  
 **Rendering:** Stream-based, inline, document-order  
 **Expressions:** Delegated to Cxy's `parseExpression()`  

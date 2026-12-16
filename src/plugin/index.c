@@ -7,10 +7,11 @@
 // Plugin actions registered:
 //   cxyml::render("markup")
 //   cxyml::render("path/to/file.cxyml")
+//   cxyml::render(stream, "markup")
 //
-// Because the action runs at parse time, `os` is emitted as an unresolved
-// identifier that CXY's semantic pass resolves from the enclosing render()
-// method scope.  No environment tuple is needed at the call site.
+// Because the action runs at parse time, `os` (or `stream`) is emitted as an
+// unresolved identifier that CXY's semantic pass resolves from the enclosing
+// scope, usually the render(os) method.
 //
 
 #include "state.h"
@@ -33,33 +34,43 @@
 #include "codegen.c"
 
 // ============================================================================
-// Plugin state access
-// ============================================================================
-
-// ============================================================================
 // File helpers
 // ============================================================================
 
-// Returns true if the string looks like a file path (ends in .cxyml)
+// Returns true when the markup argument names a .cxyml file rather than
+// holding inline markup: it ends in ".cxyml" and has no '<', '{' or line
+// break in it (inline markup that merely ends in ".cxyml" stays inline).
 static bool isFilePath(const char *markup)
 {
     size_t len = strlen(markup);
-    return len > 6 && strcmp(markup + len - 6, ".cxyml") == 0;
+    if (len <= 6 || strcmp(markup + len - 6, ".cxyml") != 0)
+        return false;
+    return strpbrk(markup, "<{\n\r") == NULL;
 }
 
-// Returns the modification time of a file, or 0 on error.
+// Returns the modification time of the file at `path`, or 0 when it cannot
+// be read.
 static time_t fileModTime(const char *path)
 {
     struct stat st;
     return stat(path, &st) == 0 ? st.st_mtime : 0;
 }
 
-
-
 // ============================================================================
 // File cache
 // ============================================================================
 
+// Returns the parse tree of the .cxyml file at `path`, parsing it on first
+// use.  The cache lives in plugin state for one compiler run, so a file used
+// by several render calls (or modules) in that run is read and parsed once;
+// a file whose mtime changed during the run is parsed again.
+//
+// ctx         – plugin context (pools, log)
+// state       – plugin state holding the cache and the lexer
+// path        – resolved file path
+// callSiteLoc – location of the cxyml::render call, for "cannot read" errors
+// Returns the first root node, or NULL when the file cannot be read, is
+// empty, or does not parse (errors logged).
 static CxymlNode *getCachedFile(CxyPluginContext *ctx,
                                 CxymlState       *state,
                                 const char       *path,
@@ -122,22 +133,32 @@ parse_file:;
 
     cxymlLexerInit(&state->lexer, src, srcLen, &fileOrigin, ctx->L);
     entry->tree = cxymlParse(&state->lexer, ctx->pool, ctx->strings, ctx->L);
+    // The tree holds only interned strings, so the buffer can go now.
+    free((void *)src);
     return entry->tree;
 }
 
 // ============================================================================
-// render! action
+// render action
 //
-// Signature:   cxyml.render!((this, os), markup)
+//   cxyml::render("markup")                  writes to `os`
+//   cxyml::render("path/to/file.cxyml")      file relative to the calling file
+//   cxyml::render(stream, "markup")          writes to `stream`
 //
-// Environment:
-//   this  – the current component instance
-//   os    – the OutputStream to write into
-//
-// Markup arg:
-//   A string literal - either raw markup or a path ending in ".cxyml"
+// The action runs at parse time and is replaced by the generated statements.
 // ============================================================================
 
+// The `render` plugin action: parses the markup (inline, or a .cxyml file
+// next to the calling source) and returns the statements that write it.
+//
+// ctx  – plugin context
+// node – the action call, for its location
+// args – the call's arguments: ("markup") or (stream, "markup").  The
+//        stream must be an identifier or path, since it is cloned into
+//        every write; the markup must be a string literal.
+// Returns a BlockStmt holding the generated statements, a noop when the
+// markup is empty or fails to parse or generate (errors logged), or NULL
+// when the arguments are wrong (error logged).
 static AstNode *cxymlRender(CxyPluginContext *ctx,
                             const AstNode    *node,
                             AstNode          *args)
@@ -170,7 +191,7 @@ static AstNode *cxymlRender(CxyPluginContext *ctx,
 
         if (args->next->next != NULL) {
             logError(ctx->L, &args->next->next->loc,
-                     "cxyml::render!: too many arguments — expected "
+                     "cxyml::render: too many arguments — expected "
                      "(\"markup\") or (stream, \"markup\")",
                      NULL);
             return NULL;
@@ -178,7 +199,7 @@ static AstNode *cxymlRender(CxyPluginContext *ctx,
 
         if (!nodeIs(streamArg, Identifier) && !nodeIs(streamArg, Path)) {
             logError(ctx->L, &streamArg->loc,
-                     "cxyml::render!: stream argument must be a plain "
+                     "cxyml::render: stream argument must be a plain "
                      "variable or path (e.g. 'ss' or 'pkg.out').\n"
                      "         For expressions with side-effects, capture "
                      "first:  var s = expr;  cxyml::render(s, \"...\")",
@@ -204,7 +225,7 @@ static AstNode *cxymlRender(CxyPluginContext *ctx,
     // 3. Validate the markup argument
     if (!nodeIs(markupArg, StringLit)) {
         logError(ctx->L, &markupArg->loc,
-                 "cxyml::render!: markup argument must be a string literal "
+                 "cxyml::render: markup argument must be a string literal "
                  "or a .cxyml file path",
                  NULL);
         return NULL;
@@ -264,6 +285,10 @@ static AstNode *cxymlRender(CxyPluginContext *ctx,
 // Plugin lifecycle
 // ============================================================================
 
+// Plugin entry point, called once by the compiler when `import plugin
+// "cxyml"` is first seen.  Creates the plugin state (lexer, file cache) in
+// ctx->pool and registers the `render` action.
+// Returns true when the action was registered.
 bool pluginInit(CxyPluginContext *ctx, const FileLoc *loc)
 {
     // Allocate and zero-initialise state using CXY's own memory pool.
@@ -277,7 +302,7 @@ bool pluginInit(CxyPluginContext *ctx, const FileLoc *loc)
     // CXY will create a parser/lexer for us when needed (e.g. cxyParseExpression).
     cxyPluginInitialize(ctx, state, pipParser);
 
-    // Register the render! action
+    // Register the render action
     return cxyPluginRegisterAction(
         ctx,
         loc,
@@ -287,6 +312,8 @@ bool pluginInit(CxyPluginContext *ctx, const FileLoc *loc)
         1);
 }
 
+// Plugin exit point, called once when compilation ends: frees the file
+// cache's bucket array (everything else lives in ctx->pool).
 void pluginDeInit(CxyPluginContext *ctx)
 {
     CxymlState *state = (CxymlState *)cxyPluginState(ctx);

@@ -30,14 +30,16 @@
 // Global counters  (defined once in main.c via TEST_HARNESS_IMPL)
 // ============================================================================
 
-extern int g_passed;
-extern int g_failed;
-extern int g_errors;   // diagnostic errors captured by the test handler
+extern int  g_passed;
+extern int  g_failed;
+extern int  g_errors;          // diagnostic errors captured by the test handler
+extern char g_lastError[512];  // text of the most recent error
 
 #ifdef TEST_HARNESS_IMPL
-int g_passed  = 0;
-int g_failed  = 0;
-int g_errors  = 0;
+int  g_passed  = 0;
+int  g_failed  = 0;
+int  g_errors  = 0;
+char g_lastError[512] = "";
 #endif
 
 // ============================================================================
@@ -61,6 +63,7 @@ static void testDiagnosticHandler(const Diagnostic *diag, void *ctx)
         format(&state, diag->fmt, diag->args);
         char *msg = formatStateToString(&state);
         fprintf(stderr, "    [error] %s\n", msg);
+        snprintf(g_lastError, sizeof(g_lastError), "%s", msg);
         free(msg);
         freeFormatState(&state);
     }
@@ -80,7 +83,18 @@ static Log makeTestLog(MemPool *pool)
 // ============================================================================
 
 // Reset the error counter before a test that expects no errors
-#define RESET_ERRORS() do { g_errors = 0; } while(0)
+#define RESET_ERRORS() do { g_errors = 0; g_lastError[0] = '\0'; } while(0)
+
+// Assert that the most recent error message contains `text`
+#define ASSERT_ERROR_CONTAINS(text)                                            \
+    do {                                                                       \
+        if (strstr(g_lastError, (text)) == NULL) {                             \
+            fprintf(stderr, "  FAIL  %s:%d  last error \"%s\" lacks \"%s\"\n",  \
+                    __FILE__, __LINE__, g_lastError, (text));                  \
+            g_failed++;                                                        \
+            return;                                                            \
+        }                                                                      \
+    } while(0)
 
 // ============================================================================
 // Assert macros

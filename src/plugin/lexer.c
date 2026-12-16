@@ -28,7 +28,7 @@
 // -----------------
 // Every token records a FileLoc.  The origin of that location depends on
 // how the markup was supplied:
-//   • Inline string  – origin is the FileLoc of the cxyml.render!() call site.
+//   • Inline string  – origin is the FileLoc of the cxyml::render(...) call site.
 //   • External file  – origin is {fileName: path, line:1, col:1}.
 //
 
@@ -43,16 +43,20 @@
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+// True when the lexer has consumed the whole source.
 static inline bool lexerAtEnd(const CxymlLexer *l)
 {
     return l->cur >= l->end;
 }
 
+// The current source byte without consuming it, or NUL at the end.
 static inline char lexerPeekChar(const CxymlLexer *l)
 {
     return lexerAtEnd(l) ? '\0' : *l->cur;
 }
 
+// Consumes and returns the current byte, updating row/col (a newline starts
+// a new row).  Must not be called at the end of the source.
 static inline char lexerAdvanceChar(CxymlLexer *l)
 {
     char c = *l->cur++;
@@ -83,17 +87,21 @@ static inline void lexerEndLoc(const CxymlLexer *l, FileLoc *loc)
     loc->end.col = l->col;
 }
 
+// True for a byte that may start a tag or attribute name: a letter, `_` or
+// `@` (for `<@insert>` and `<@id:tag>`).
 static inline bool isIdentStart(char c)
 {
     return isAsciiAlpha(c) || c == '_' || c == '@';
 }
 
+// True for a byte that may continue a name: letters, digits, `_`, `-`, `.`
+// and `:`.
 static inline bool isIdentContinue(char c)
 {
     return isAsciiAlnum(c) || c == '_' || c == '-' || c == '.' || c == ':';
 }
 
-// Build a token from already-advanced source positions
+// Builds a token of `type` over `len` bytes at `start`, located at `loc`.
 static CxymlToken makeToken(CxymlTokenType type,
                             const char    *start,
                             u32            len,
@@ -102,6 +110,8 @@ static CxymlToken makeToken(CxymlTokenType type,
     return (CxymlToken){.type = type, .start = start, .len = len, .loc = loc};
 }
 
+// Logs `msg` at the current position and returns a CXYML_TOK_ERROR token.
+// The parser stops at an error token without logging again.
 static CxymlToken errorToken(CxymlLexer *l, const char *msg)
 {
     FileLoc loc = lexerCurrentLoc(l);
@@ -145,8 +155,17 @@ static bool matchKeyword(const CxymlLexer *l, const char *kw, u32 kwlen)
 //
 // Captures raw characters from the current position until `}}`, tracking
 // nested `{}` pairs so that e.g. `{{ if obj.fn({}) }}` works correctly.
+// Characters inside Cxy string and character literals ("..." and '...',
+// with backslash escapes) are skipped, so `{{ x == "{" }}` and
+// `{{ "}}" }}` capture the whole expression.
 // Consumes the closing `}}` before returning.
-// Returns an error token when the input ends before `}}` is found.
+//
+// l     – lexer positioned inside the directive
+// type  – token type to return on success
+// start – first byte of the payload (may be before l->cur)
+// loc   – location of the payload; its end is set here
+// Returns a `type` token spanning start..`}}`, or CXYML_TOK_ERROR (logged)
+// when the input ends first.
 // ---------------------------------------------------------------------------
 
 static CxymlToken captureUntilClose(CxymlLexer     *l,
@@ -159,6 +178,21 @@ static CxymlToken captureUntilClose(CxymlLexer     *l,
     while (!lexerAtEnd(l)) {
         char c = lexerPeekChar(l);
 
+        if (c == '"' || c == '\'') {
+            char quote = lexerAdvanceChar(l);
+            while (!lexerAtEnd(l) && lexerPeekChar(l) != quote) {
+                if (lexerPeekChar(l) == '\\') {
+                    lexerAdvanceChar(l);
+                    if (lexerAtEnd(l))
+                        break;
+                }
+                lexerAdvanceChar(l);
+            }
+            if (lexerAtEnd(l))
+                break;
+            lexerAdvanceChar(l); // closing quote
+            continue;
+        }
         if (c == '{') {
             depth++;
             lexerAdvanceChar(l);
@@ -252,6 +286,9 @@ static bool matchCaseKeyword(const CxymlLexer *l, const char *kw, u32 kwlen)
     return true;
 }
 
+// Lexes the rest of a <!DOCTYPE ...> after "<!" (start points at the "<");
+// quoted strings inside may contain '>'.  Returns a CXYML_TOK_DOCTYPE token
+// spanning the whole declaration, or an error token when '>' is missing.
 static CxymlToken lexDoctype(CxymlLexer *l, const char *start, FileLoc loc)
 {
     // Advance past "DOCTYPE" (7 chars)
@@ -465,6 +502,15 @@ static CxymlToken lexInterp(CxymlLexer *l)
 // Public API
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// cxymlLexerInit
+//
+// Prepares `l` to lex `len` bytes at `src` (not copied: the buffer must
+// outlive the lexer's use).  `origin` is the location of the first byte —
+// the call site for inline markup, {file, 1, 1} for a .cxyml file — and
+// token locations count rows/cols from it.  Errors go to `L`.  Starts in
+// CONTENT mode with no lookahead.
+// ---------------------------------------------------------------------------
 void cxymlLexerInit(CxymlLexer    *l,
                     const char    *src,
                     size_t         len,
@@ -482,7 +528,16 @@ void cxymlLexerInit(CxymlLexer    *l,
     l->L       = L;
 }
 
-// Advance and return the next token.
+// ---------------------------------------------------------------------------
+// cxymlLexerNext
+//
+// Consumes and returns the next token (the peeked one, if any).  What is
+// produced depends on the mode: CONTENT gives TEXT, OPEN, COMMENT, DOCTYPE
+// and {{ }} tokens; TAG gives names, '=', '/', '>', strings and plain
+// {{ expr }} (a directive inside a tag is an error); the FOR_* modes walk
+// the header of {{ for x in expr }}.  Returns CXYML_TOK_EOF at the end and
+// CXYML_TOK_ERROR (already logged) for bad input.
+// ---------------------------------------------------------------------------
 CxymlToken cxymlLexerNext(CxymlLexer *l)
 {
     if (l->hasPeek) {
@@ -506,7 +561,21 @@ CxymlToken cxymlLexerNext(CxymlLexer *l)
     if ((l->mode == CXYML_MODE_CONTENT || l->mode == CXYML_MODE_TAG) &&
          c == '{' && (l->cur + 1) < l->end && l->cur[1] == '{')
     {
-        return lexInterp(l);
+        if (l->mode != CXYML_MODE_TAG)
+            return lexInterp(l);
+
+        // Inside a tag only a plain {{ expr }} is allowed.  A directive
+        // would switch the lexer out of TAG mode half way through the tag.
+        FileLoc    loc = lexerCurrentLoc(l);
+        CxymlToken tok = lexInterp(l);
+        if (tok.type == CXYML_TOK_INTERP_EXPR || tok.type == CXYML_TOK_ERROR)
+            return tok;
+        l->mode = CXYML_MODE_TAG;
+        logError(l->L, &loc,
+                 "cxyml: {s} cannot be used inside a tag; for a conditional "
+                 "attribute write {{{{ when(cond, \"name\") }}",
+                 (FormatArg[]){{.s = cxymlTokenName(tok.type)}});
+        return makeToken(CXYML_TOK_ERROR, l->cur, 0, loc);
     }
 
     switch (l->mode) {
@@ -618,7 +687,9 @@ CxymlToken cxymlLexerNext(CxymlLexer *l)
     return errorToken(l, "cxyml: internal lexer error (unknown mode)");
 }
 
-// Peek at the next token without consuming it.
+// Returns the next token without consuming it (one token of lookahead).
+// Note that peeking moves the source position past that token, which is
+// why cxymlLexerPeekChar can look at the byte after a peeked '<'.
 CxymlToken cxymlLexerPeek(CxymlLexer *l)
 {
     if (!l->hasPeek) {
@@ -628,13 +699,14 @@ CxymlToken cxymlLexerPeek(CxymlLexer *l)
     return l->ahead;
 }
 
-// Check whether the next token matches the given type.
+// Returns true when the next token has type `type`; consumes nothing.
 bool cxymlLexerCheck(CxymlLexer *l, CxymlTokenType type)
 {
     return cxymlLexerPeek(l).type == type;
 }
 
-// Consume the next token and return true only if its type matches.
+// Consumes the next token only when it has type `expected`, storing it in
+// `out` (may be NULL).  Returns true when it matched; logs nothing.
 bool cxymlLexerMatch(CxymlLexer *l, CxymlTokenType expected, CxymlToken *out)
 {
     CxymlToken t = cxymlLexerPeek(l);
@@ -646,18 +718,119 @@ bool cxymlLexerMatch(CxymlLexer *l, CxymlTokenType expected, CxymlToken *out)
     return true;
 }
 
-// Consume the next token and emit an error if it does not match.
+// ---------------------------------------------------------------------------
+// cxymlLexerExpect
+//
+// Consumes the next token and checks its type.
+//
+// l        – the lexer
+// expected – the token type required here
+// out      – receives the token when it matches; may be NULL
+// Returns true when the token matched.  Otherwise logs
+// "cxyml: expected <what> but found <what>" (unless the token is itself an
+// error token, which was logged when it was made) and returns false.
+// ---------------------------------------------------------------------------
 bool cxymlLexerExpect(CxymlLexer *l, CxymlTokenType expected, CxymlToken *out)
 {
     CxymlToken t = cxymlLexerNext(l);
     if (t.type != expected) {
-        logError(l->L, &t.loc,
-                 "cxyml: unexpected token (got {i32}, expected {i32})",
-                 (FormatArg[]){{.i32 = (i32)t.type},
-                               {.i32 = (i32)expected}});
+        if (t.type != CXYML_TOK_ERROR) {
+            logError(l->L, &t.loc,
+                     "cxyml: expected {s} but found {s}",
+                     (FormatArg[]){{.s = cxymlTokenName(expected)},
+                                   {.s = cxymlTokenName(t.type)}});
+        }
         return false;
     }
     if (out)
         *out = t;
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// cxymlTokenName
+//
+// type – a token type
+// Returns a short human-readable name for `type`, used in diagnostics
+// (for example "'{{ /if }}'" or "the end of the markup").
+// ---------------------------------------------------------------------------
+const char *cxymlTokenName(CxymlTokenType type)
+{
+    switch (type) {
+        case CXYML_TOK_EOF:          return "the end of the markup";
+        case CXYML_TOK_OPEN:         return "'<'";
+        case CXYML_TOK_CLOSE:        return "'>'";
+        case CXYML_TOK_SLASH:        return "'/'";
+        case CXYML_TOK_BANG:         return "'!'";
+        case CXYML_TOK_EQUALS:       return "'='";
+        case CXYML_TOK_IDENT:        return "a tag or attribute name";
+        case CXYML_TOK_STRING:       return "a quoted string";
+        case CXYML_TOK_TEXT:         return "text";
+        case CXYML_TOK_RAW_TEXT:     return "raw text";
+        case CXYML_TOK_INTERP_OPEN:  return "'{{'";
+        case CXYML_TOK_INTERP_EXPR:  return "'{{ expr }}'";
+        case CXYML_TOK_INTERP_CLOSE: return "'}}'";
+        case CXYML_TOK_COMMENT:      return "a comment";
+        case CXYML_TOK_DOCTYPE:      return "'<!DOCTYPE>'";
+        case CXYML_TOK_IN:           return "'in'";
+        case CXYML_TOK_CTRL_FOR:     return "'{{ for }}'";
+        case CXYML_TOK_CTRL_END_FOR: return "'{{ /for }}'";
+        case CXYML_TOK_CTRL_IF:      return "'{{ if }}'";
+        case CXYML_TOK_CTRL_ELSE_IF: return "'{{ else if }}'";
+        case CXYML_TOK_CTRL_ELSE:    return "'{{ else }}'";
+        case CXYML_TOK_CTRL_END_IF:  return "'{{ /if }}'";
+        case CXYML_TOK_ERROR:        return "an invalid token";
+    }
+    return "an unknown token";
+}
+
+// ---------------------------------------------------------------------------
+// cxymlLexerRawText
+//
+// Reads the content of a raw-text element (<script>, <style>) verbatim, up
+// to (not including) its closing tag `</tag` (ASCII case-insensitive,
+// followed by '>', '/' or whitespace).  No tags, interpolation or
+// whitespace folding happen inside.  Call it right after the '>' of the
+// opening tag has been consumed, with no token peeked.
+//
+// l   – the lexer, in CONTENT mode with no lookahead
+// tag – the element name (NUL-terminated)
+// Returns a CXYML_TOK_RAW_TEXT token (len may be 0); the lexer is left at
+// the '<' of the closing tag.  Returns CXYML_TOK_ERROR (logged) when the
+// closing tag is missing.
+// ---------------------------------------------------------------------------
+CxymlToken cxymlLexerRawText(CxymlLexer *l, const char *tag)
+{
+    FileLoc     loc    = lexerCurrentLoc(l);
+    const char *start  = l->cur;
+    u32         tagLen = (u32)strlen(tag);
+
+    l->hasPeek = false;
+    while (!lexerAtEnd(l)) {
+        if (l->cur[0] == '<' && (l->cur + 1) < l->end && l->cur[1] == '/' &&
+            (u32)(l->end - l->cur) >= tagLen + 2)
+        {
+            bool same = true;
+            for (u32 i = 0; i < tagLen; i++) {
+                if (!isAsciiCaseEqual(l->cur[2 + i], tag[i])) {
+                    same = false;
+                    break;
+                }
+            }
+            const char *after = l->cur + 2 + tagLen;
+            if (same && (after >= l->end || *after == '>' || *after == '/' ||
+                         isAsciiSpace(*after)))
+            {
+                lexerEndLoc(l, &loc);
+                return makeToken(CXYML_TOK_RAW_TEXT, start,
+                                 (u32)(l->cur - start), loc);
+            }
+        }
+        lexerAdvanceChar(l);
+    }
+
+    logError(l->L, &loc,
+             "cxyml: <{s}> is not closed; expected '</{s}>'",
+             (FormatArg[]){{.s = tag}, {.s = tag}});
+    return makeToken(CXYML_TOK_ERROR, l->cur, 0, loc);
 }

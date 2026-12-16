@@ -1,13 +1,15 @@
 module elements
 
-import { View, ViewBase } from "./view.cxy"
+import { View, ViewBase, htmlEscape } from "./view.cxy"
 
-// Text node - renders plain text without tags
+/// A text node: renders its content HTML-escaped, with no tag around it.
 pub class Text: View {
     @static
     - EMPTY_STRING = String("");
     - _content: String = null;
 
+    /// A text node holding `content`: a String (taken over), another string type, a number or a bool
+    /// (formatted into a new String). Any other type is a compile error.
     func `init`[T](content: T) {
         #if T.isString && T.isClass {
             _content = &&content
@@ -21,17 +23,20 @@ pub class Text: View {
         }
     }
 
+    /// Writes the content to `os`, HTML-escaped; nothing when it is null.
     @override
     func render(os: &OutputStream): void {
         if (_content != null) {
-            os << _content
+            htmlEscape(os, _content)
         }
     }
 
+    /// Replaces the content.
     func setContent(content: String): void {
         _content = &&content
     }
 
+    /// The content, or an empty string when there is none.
     @inline
     const func content() {
         if (_content == null)
@@ -40,8 +45,9 @@ pub class Text: View {
     }
 }
 
-// Button element
+/// A `<button>` with an optional text child.
 pub class Button: View {
+    /// A button showing `text` (escaped), or an empty button when `text` is null.
     func `init`(text: String = null) {
         _tag = "button".S
         if (text != null) {
@@ -50,33 +56,18 @@ pub class Button: View {
     }
 }
 
-// Input element (self-closing)
+/// An `<input type="...">` element; a void tag, so it renders `<input ... />`.
 pub class Input: View {
+    /// An input of type `typ` (default `text`).
     func `init`(typ: String = "text".S) {
         _tag = "input".S
         setAttribute("type".S, &&typ)
     }
-
-    @override
-    func render(os: &OutputStream): void {
-        os << "<" << _tag
-
-        if (_attributes != null) {
-            for (key, value: _attributes) {
-                os << " " << key << "=\""
-                if value != null {
-                    os << value
-                }
-                os << "\""
-            }
-        }
-
-        os << " />"
-    }
 }
 
-// Label element
+/// A `<label>` with an optional text child.
 pub class Label: View {
+    /// A label showing `text` (escaped), or an empty label when `text` is null.
     func `init`(text: String = null) {
         _tag = "label".S
         if (text != null) {
@@ -85,8 +76,9 @@ pub class Label: View {
     }
 }
 
-// Span element
+/// A `<span>` with an optional text child.
 pub class Span: View {
+    /// A span showing `text` (escaped), or an empty span when `text` is null.
     func `init`(text: String = null) {
         _tag = "span".S
         if (text != null) {
@@ -95,8 +87,9 @@ pub class Span: View {
     }
 }
 
-// Paragraph element
+/// A `<p>` paragraph with an optional text child.
 pub class P: View {
+    /// A paragraph showing `text` (escaped), or an empty paragraph when `text` is null.
     func `init`(text: String = null) {
         _tag = "p".S
         if (text != null) {
@@ -105,8 +98,9 @@ pub class P: View {
     }
 }
 
-// Heading elements
+/// An `<h1>` heading with an optional text child.
 pub class H1: View {
+    /// A heading showing `text` (escaped), or an empty heading when `text` is null.
     func `init`(text: String = null) {
         _tag = "h1".S
         if (text != null) {
@@ -115,7 +109,9 @@ pub class H1: View {
     }
 }
 
+/// An `<h2>` heading with an optional text child.
 pub class H2: View {
+    /// A heading showing `text` (escaped), or an empty heading when `text` is null.
     func `init`(text: String = null) {
         _tag = "h2".S
         if (text != null) {
@@ -124,7 +120,9 @@ pub class H2: View {
     }
 }
 
+/// An `<h3>` heading with an optional text child.
 pub class H3: View {
+    /// A heading showing `text` (escaped), or an empty heading when `text` is null.
     func `init`(text: String = null) {
         _tag = "h3".S
         if (text != null) {
@@ -133,8 +131,10 @@ pub class H3: View {
     }
 }
 
-// Link element
+/// An `<a>` link. The href is checked when rendered: one that `isSafeUrl` refuses (`javascript:` and the like)
+/// is left out.
 pub class A: View {
+    /// A link to `href` showing `text` (escaped); either may be null.
     func `init`(href: String = null, text: String = null) {
         _tag = "a".S
         if (href != null) {
@@ -146,8 +146,9 @@ pub class A: View {
     }
 }
 
-// Image element (self-closing)
+/// An `<img>` element; a void tag, so it renders `<img ... />`. A `src` that `isSafeUrl` refuses is left out.
 pub class Img: View {
+    /// An image of `src` with alternative text `alt`; either may be null.
     func `init`(src: String = null, alt: String = null) {
         _tag = "img".S
         if (src != null) {
@@ -157,23 +158,11 @@ pub class Img: View {
             setAttribute("alt".S, &&alt)
         }
     }
-
-    @override
-    func render(os: &OutputStream): void {
-        os << "<" << _tag
-
-        if (_attributes != null) {
-            for (key, value: _attributes) {
-                os << " " << key << "=\"" << value << "\""
-            }
-        }
-
-        os << " />"
-    }
 }
 
-// Div element (explicit)
+/// A `<div>` with no children until some are added; renders `<div></div>` when empty.
 pub class Div: View {
+    /// An empty div.
     func `init`() {
         _tag = "div".S
     }
@@ -329,4 +318,30 @@ test "Complex element hierarchy" {
     ok!(html.contains("Welcome"))
     ok!(html.contains("<p"))
     ok!(html.contains("Hello world"))
+}
+
+test "Text escapes its content" {
+    var text = Text("<script>alert('x')</script> & more".S)
+    var html = String()
+    text.render(&html)
+    ok!(html == "&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt; &amp; more".S)
+}
+
+test "Elements escape attribute values" {
+    var input = Input("text\" onfocus=\"alert(1)".S)
+    ok!(input.renderToString() == "<input type=\"text&quot; onfocus=&quot;alert(1)\" />")
+
+    var img = Img("a.png".S, "\"><b>".S)
+    var html = img.renderToString()
+    ok!(html.contains("alt=\"&quot;&gt;&lt;b&gt;\""))
+    ok!(!html.contains("</img>"))
+}
+
+test "A leaves out an unsafe href" {
+    var link = A("javascript:alert(1)".S, "x".S)
+    ok!(link.renderToString() == "<a>x</a>")
+}
+
+test "Empty Div closes its tag" {
+    ok!(Div().renderToString() == "<div></div>")
 }

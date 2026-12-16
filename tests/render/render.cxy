@@ -1,0 +1,145 @@
+// End-to-end tests: markup compiled by the cxyml plugin and rendered.
+import plugin "cxyml" as cxyml
+import { View, when } from "../../src/view.cxy"
+
+class Text1: View {
+    - _name: String
+    func `init`(name: String) { _name = &&name }
+    @override
+    func render(os: &OutputStream): void {
+        cxyml::render("<p>Hi {{ _name }}</p>")
+    }
+}
+
+test "interpolated text is escaped" {
+    var v = Text1("<b>".S)
+    ok!(v.renderToString() == "<p>Hi &lt;b&gt;</p>")
+}
+
+class BareAttr: View {
+    - _extra: String
+    - _on: bool
+    func `init`(extra: String, on: bool) {
+        _extra = &&extra
+        _on = on
+    }
+    @override
+    func render(os: &OutputStream): void {
+        cxyml::render("""<div {{ _extra }} {{ when(_on, ("data-x", &_extra)) }}></div>""")
+    }
+}
+
+test "a bare string attribute cannot inject markup" {
+    var v = BareAttr("x onmouseover=\"alert(1)\"><script>".S, true)
+    ok!(v.renderToString() ==
+        "<div x onmouseoveralert(1)script data-x=\"x onmouseover=&quot;alert(1)&quot;&gt;&lt;script&gt;\"></div>")
+}
+
+test "a bare flag attribute still works" {
+    var v = BareAttr("disabled".S, false)
+    ok!(v.renderToString() == "<div disabled></div>")
+}
+
+class QuotedValue: View {
+    - _cls: String
+    func `init`(cls: String) { _cls = &&cls }
+    @override
+    func render(os: &OutputStream): void {
+        cxyml::render("""<p class="box {{ _cls }} end" title='say "hi"'>x</p>""")
+    }
+}
+
+test "a quoted value interpolates, escapes and re-quotes" {
+    var v = QuotedValue("a\"<".S)
+    ok!(v.renderToString() == "<p class=\"box a&quot;&lt; end\" title=\"say &quot;hi&quot;\">x</p>")
+}
+
+class Tags: View {
+    func `init`() {}
+    @override
+    func render(os: &OutputStream): void {
+        cxyml::render("""
+            <div><input type="text"><br><span>s</span><i /></div>
+        """)
+    }
+}
+
+test "void tags without a slash and self-closed non-void tags" {
+    var v = Tags()
+    ok!(v.renderToString() == "<div><input type=\"text\" /><br /><span>s</span><i></i></div>")
+}
+
+class Script: View {
+    func `init`() {}
+    @override
+    func render(os: &OutputStream): void {
+        cxyml::render("""<script>if (a<b) { f("{{x}}"); }</script><pre>  a
+  b</pre>""")
+    }
+}
+
+test "script is raw text and pre keeps its whitespace" {
+    var v = Script()
+    ok!(v.renderToString() == "<script>if (a<b) { f(\"{{x}}\"); }</script><pre>  a\n  b</pre>")
+}
+
+class Spent: View {
+    - _cost: bool
+    func `init`(cost: bool) { _cost = cost }
+    @override
+    func render(os: &OutputStream): void {
+        cxyml::render("""<p>Spent {{ if _cost }}$5{{ /if }}</p>""")
+    }
+}
+
+test "the space before a directive on the same line is kept" {
+    var v = Spent(true)
+    ok!(v.renderToString() == "<p>Spent $5</p>")
+}
+
+class Braces: View {
+    - _s: String
+    func `init`(s: String) { _s = &&s }
+    @override
+    func render(os: &OutputStream): void {
+        cxyml::render("""<p>{{ _s == "{" ? "open" : "}}" }}</p>""")
+    }
+}
+
+test "braces inside a string in an expression" {
+    ok!(Braces("{".S).renderToString() == "<p>open</p>")
+    ok!(Braces("x".S).renderToString() == "<p>}}</p>")
+}
+
+class Inner: View {
+    func `init`() {}
+    @override
+    func render(os: &OutputStream): void {
+        cxyml::render("<b>in</b>")
+    }
+}
+
+class Outer: View {
+    - _inner: Inner
+    func `init`() { _inner = Inner() }
+    @override
+    func render(os: &OutputStream): void {
+        cxyml::render("""<div><@insert view={{ _inner }}></div><p>after</p>""")
+    }
+}
+
+test "insert does not swallow the parent's closing tag" {
+    ok!(Outer().renderToString() == "<div><b>in</b></div><p>after</p>")
+}
+
+class EndsLikeFile: View {
+    func `init`() {}
+    @override
+    func render(os: &OutputStream): void {
+        cxyml::render("<p>see notes.cxyml</p>")
+    }
+}
+
+test "inline markup ending in .cxyml is not a file path" {
+    ok!(EndsLikeFile().renderToString() == "<p>see notes.cxyml</p>")
+}

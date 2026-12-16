@@ -1,5 +1,10 @@
 # Cxyml Implementation Analysis
 
+> **Obsolete — kept for history.** This is the analysis written before the plugin was built. It describes
+> generating object construction (`Div()` / `addChild`) and caching "across compilation units"; neither was
+> built. The plugin writes strings straight to the output stream, and its file cache lasts one compiler run.
+> For how cxyml works today see README.md, docs/GUIDE.md and docs/plugin-design.md.
+
 ## Executive Summary
 
 **Recommendation:** ✅ **YES, implement the Cxyml plugin**

@@ -645,13 +645,11 @@ static void test_codegen_component_string_attr_becomes_ctor_arg(void)
 static void test_codegen_component_bool_attr_skipped_as_ctor_arg(void)
 {
     setupCodegen();
-    // Boolean flag attributes produce no constructor argument
+    // A flag attribute has no value to pass to a component: an error, not
+    // a silently dropped argument.
     AstNode *stmts = parseAndGenerate("<Card disabled />");
-    ASSERT_NOT_NULL(stmts);
-    const AstNode *init = blockBody(stmts)->varDecl.init;
-    ASSERT_TRUE(nodeIs(init, CallExpr));
-    ASSERT_NULL(init->callExpr.args);
-    ASSERT_NO_ERRORS();
+    ASSERT_NULL(stmts);
+    ASSERT_HAS_ERRORS();
     teardownCodegen();
 }
 
@@ -809,7 +807,7 @@ static void test_codegen_action_builtin(void)
     setupCodegen();
     AstNode *stmts = parseAndGenerate("<@action:ui-element attr=\"Hello\" />");
     ASSERT_NOT_NULL(stmts);
-    // 2 statements: action("ui-element") and os << "<ui-element attr=\"Hello\" />"
+    // 2 statements: action("ui-element") and os << "<ui-element attr=\"Hello\"></ui-element>"
     ASSERT_EQ(countStmts(stmts), 2);
 
     // First statement is the action call: this.action("action", "ui-element")
@@ -832,7 +830,8 @@ static void test_codegen_action_builtin(void)
     // Second statement is the element stream write
     const AstNode *stmt1 = nthStmt(stmts, 1);
     ASSERT_TRUE(isStreamWrite(stmt1));
-    ASSERT_STR_EQ(streamWriteStr(stmt1), "<ui-element attr=\"Hello\" />");
+    // A non-void element written with '/>' gets a real closing tag.
+    ASSERT_STR_EQ(streamWriteStr(stmt1), "<ui-element attr=\"Hello\"></ui-element>");
 
     ASSERT_NO_ERRORS();
     teardownCodegen();
@@ -988,6 +987,101 @@ static void test_codegen_else_branch_empty_body(void)
     teardownCodegen();
 }
 
+// ============================================================================
+// Codegen - review fixes
+// ============================================================================
+
+// '<div />' on a non-void element gets a closing tag (finding 7).
+static void test_codegen_non_void_self_closing_gets_close(void)
+{
+    setupCodegen();
+    AstNode *stmts = parseAndGenerate("<div /><textarea />");
+    ASSERT_NOT_NULL(stmts);
+    ASSERT_STR_EQ(streamWriteStr(stmts), "<div></div><textarea></textarea>");
+    ASSERT_NO_ERRORS();
+    teardownCodegen();
+}
+
+// A '"' inside a static value is re-quoted (finding 9).
+static void test_codegen_static_value_requoted(void)
+{
+    setupCodegen();
+    AstNode *stmts = parseAndGenerate("<p title='say \"hi\"'></p>");
+    ASSERT_NOT_NULL(stmts);
+    ASSERT_STR_EQ(streamWriteStr(stmts), "<p title=\"say &quot;hi&quot;\"></p>");
+    ASSERT_NO_ERRORS();
+    teardownCodegen();
+}
+
+// A dynamic on* handler is an error (finding 10).
+static void test_codegen_dynamic_event_handler_error(void)
+{
+    setupCodegen();
+    AstNode *stmts = parseAndGenerate("<a onclick={{ js }}>x</a>");
+    ASSERT_NULL(stmts);
+    ASSERT_ERROR_CONTAINS("'onclick' cannot take a dynamic value");
+    teardownCodegen();
+}
+
+static void test_codegen_quoted_event_handler_interp_error(void)
+{
+    setupCodegen();
+    AstNode *stmts = parseAndGenerate("<a onClick=\"go({{ id }})\">x</a>");
+    ASSERT_NULL(stmts);
+    ASSERT_ERROR_CONTAINS("'onClick' cannot take a dynamic value");
+    teardownCodegen();
+}
+
+// A directive inside a quoted value is an error.
+static void test_codegen_directive_in_quoted_value_error(void)
+{
+    setupCodegen();
+    AstNode *stmts = parseAndGenerate("<a class=\"{{ if x }}on{{ /if }}\">x</a>");
+    ASSERT_NULL(stmts);
+    ASSERT_ERROR_CONTAINS("control directives cannot be used inside the quoted value");
+    teardownCodegen();
+}
+
+// Component children are an error, not silently dropped (finding 4).
+static void test_codegen_component_children_error(void)
+{
+    setupCodegen();
+    AstNode *stmts = parseAndGenerate("<Card><p>Body</p></Card>");
+    ASSERT_NULL(stmts);
+    ASSERT_ERROR_CONTAINS("<Card> is a component and its children would not be rendered");
+    teardownCodegen();
+}
+
+static void test_codegen_component_unnamed_attr_error(void)
+{
+    setupCodegen();
+    AstNode *stmts = parseAndGenerate("<Card {{ x }} />");
+    ASSERT_NULL(stmts);
+    ASSERT_ERROR_CONTAINS("an unnamed '{{ expr }}' attribute cannot be passed");
+    teardownCodegen();
+}
+
+static void test_codegen_component_interp_in_quoted_value_error(void)
+{
+    setupCodegen();
+    AstNode *stmts = parseAndGenerate("<Card title=\"Hi {{ name }}\" />");
+    ASSERT_NULL(stmts);
+    ASSERT_ERROR_CONTAINS("inside the quoted value of 'title' is not expanded");
+    teardownCodegen();
+}
+
+// Static <script> content is written verbatim.
+static void test_codegen_script_verbatim(void)
+{
+    setupCodegen();
+    AstNode *stmts = parseAndGenerate("<script>if (a<b) { x(\"{{y}}\"); }</script>");
+    ASSERT_NOT_NULL(stmts);
+    ASSERT_EQ(countStmts(stmts), 1);
+    ASSERT_STR_EQ(streamWriteStr(stmts), "<script>if (a<b) { x(\"{{y}}\"); }</script>");
+    ASSERT_NO_ERRORS();
+    teardownCodegen();
+}
+
 void run_codegen_tests(Log *log)
 {
     g_codegen_log = log;
@@ -1072,4 +1166,15 @@ void run_codegen_tests(Log *log)
     RUN_TEST(test_codegen_else_branch_is_block);
     RUN_TEST(test_codegen_else_branch_body_write);
     RUN_TEST(test_codegen_else_branch_empty_body);
+
+    SUITE("Codegen - review fixes");
+    RUN_TEST(test_codegen_non_void_self_closing_gets_close);
+    RUN_TEST(test_codegen_static_value_requoted);
+    RUN_TEST(test_codegen_dynamic_event_handler_error);
+    RUN_TEST(test_codegen_quoted_event_handler_interp_error);
+    RUN_TEST(test_codegen_directive_in_quoted_value_error);
+    RUN_TEST(test_codegen_component_children_error);
+    RUN_TEST(test_codegen_component_unnamed_attr_error);
+    RUN_TEST(test_codegen_component_interp_in_quoted_value_error);
+    RUN_TEST(test_codegen_script_verbatim);
 }

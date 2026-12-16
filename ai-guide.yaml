@@ -1,0 +1,745 @@
+v: 1
+language: cxy
+source: package
+description: |
+  Task-oriented reference for the cxyml template plugin (`cxyml::render`), its runtime (View, CxymlOutputStream,
+  renderAttribute, when) and the ui-kit SsrPageComponent model. Keys use the `cxy:@cxyml#<category>/<slug>`
+  convention so cards join the cxy language guide and symbol index.
+entries:
+  - key: cxy:@cxyml#setup/plugin-import
+    category: setup
+    title: Importing the cxyml plugin and runtime
+    keywords:
+      - import plugin
+      - cxyml
+      - '@cxyml'
+      - View
+    intent:
+      - how to use cxyml templates in a cxy file
+      - import the cxyml plugin
+      - what to import from @cxyml
+    summary: Templates need the compile-time plugin import plus the runtime types from the `@cxyml` package.
+    rules:
+      - Import the plugin with `import plugin "cxyml" as cxyml`; templates are then written as `cxyml::render(...)`.
+      - 'Runtime exports of `@cxyml` (index.cxy): `ViewBase`, `View`, `CxymlOutputStream`, `htmlEscape`, `Quote`, `HxNotEmpty`,
+        `when`, and the element classes `Text`, `Button`, `Input`, `Label`, `Span`, `P`, `H1`, `H2`, `H3`, `A`, `Img`, `Div`.'
+      - The generated code refers to the macros `cxymlOutputStream` and `cxymlRenderAttribute`; they are global macros defined
+        in src/view.cxy, so no extra import is needed for them.
+      - The plugin is registered with a single action, `render` (src/plugin/index.c pluginInit).
+    examples:
+      - label: Imports used by ui-kit components
+        code: |
+          import plugin "cxyml" as cxyml
+          import { View } from "@cxyml"
+          import { SsrPageComponent } from "./ssr-component.cxy"
+    pitfalls:
+      - wrong: cxyml.render!((this, os), "<p>hi</p>")
+        right: cxyml::render("<p>hi</p>")
+        why: The `render!` macro form with an environment tuple only appears in old docs; the action is `cxyml::render`.
+    see_also:
+      - cxy:@cxyml#setup/render-call
+      - cxy:@cxyml#views/view-model
+  - key: cxy:@cxyml#setup/render-call
+    category: setup
+    title: cxyml::render call forms, stream argument and .cxyml files
+    keywords:
+      - cxyml::render
+      - os
+      - .cxyml
+      - stream
+    intent:
+      - write html to a custom stream with cxyml
+      - load a template from a .cxyml file
+      - where does cxyml write output
+      - cxyml render outside render method
+    summary: '`cxyml::render` takes inline markup or a `.cxyml` path, writes to `os` by default or to an explicit stream variable,
+      and expands in place into a block of statements.'
+    rules:
+      - 'One argument: `cxyml::render("""markup""")` writes to the identifier `os`, resolved from the enclosing scope (normally
+        `render(os: &OutputStream)`).'
+      - 'Two arguments: `cxyml::render(stream, """markup""")`; `stream` must be a plain identifier or path, otherwise the
+        error says to capture it first (`var s = expr`). Three or more arguments is an error.'
+      - The markup argument must be a string literal.
+      - A literal ending in `.cxyml` with no `<`, `{` or line break in it is a file path, read from disk relative to the
+        directory of the calling .cxy file; its parse tree is cached by path and mtime for the compiler run.
+      - The call expands to a block in the same scope, so locals declared before the call are visible in `{{ }}`.
+      - Components, `<@insert>` and `<@action:tag>` emit `this.setParent`/`this.action` calls, so templates using them must
+        be inside a method of a `ViewBase` subclass.
+    examples:
+      - label: Inline template in render (ui-kit styles.cxy)
+        code: |
+          @override
+          func render(os: &OutputStream): void {
+              var table = this.moduleTable()
+              if !table {
+                  return
+              }
+              var assetHash = table&.assetHash()
+              cxyml::render("""
+              {{ for url in table&.styles() }}
+                  <link rel="stylesheet" href={{url.0}} />
+              {{ /for }}
+              {{ if assetHash }}
+                  <meta name="ui-assets" content={{ *assetHash }} />
+              {{ /if }}
+              """)
+          }
+      - label: Explicit stream and file template
+        code: |
+          var out = String()
+          cxyml::render(out, """<p>{{ _name }}</p>""")
+
+          cxyml::render("greeting.cxyml")   // resolved next to this .cxy file
+    pitfalls:
+      - wrong: cxyml::render(resp.body(), "<p>x</p>")
+        right: |-
+          var body = resp.body()
+          cxyml::render(body, "<p>x</p>")
+        why: The stream argument is cloned into every write, so only identifiers and paths are accepted.
+    see_also:
+      - cxy:@cxyml#setup/plugin-import
+      - cxy:@cxyml#syntax/elements
+  - key: cxy:@cxyml#syntax/elements
+    category: syntax
+    title: 'Elements, void tags, self-closing, comments and DOCTYPE'
+    keywords:
+      - '<tag>'
+      - '/>'
+      - 'void'
+      - '<!-- -->'
+      - '<!DOCTYPE>'
+    intent:
+      - 'how to write html elements in cxyml'
+      - 'self closing tags in cxyml'
+      - 'input br meta tags in cxyml'
+      - 'mismatched closing tag error'
+      - 'unclosed element error'
+    summary: 'Lowercase tags are written as HTML; uppercase tags are components. Void elements never have children; other elements always get a closing tag.'
+    rules:
+      - 'A tag whose first letter is A-Z is a component; anything else is written as HTML. Tag names may contain letters, digits, `_`, `-`, `.`, `:` (custom elements like `ui-tabs` work).'
+      - 'Void elements (`area base br col embed hr img input link meta param source track wbr`) end at their `>`: `<input ...>` and `<input ... />` are the same, an XHTML-style `</input>` right after is accepted, and they are written `<input ... />`.'
+      - 'Any other element written `<div />` is written `<div></div>`, since browsers ignore the `/` on a non-void element.'
+      - 'A closing tag must match its opening tag (`mismatched closing tag`); a stray closing tag is `closing tag has no matching opening tag`; an element still open at the end is `<div> is not closed; expected ''</div>''`. The first markup error stops the template.'
+      - '`<!-- ... -->` comments are dropped at compile time; `<!DOCTYPE ...>` is written as-is (case-insensitive).'
+      - 'Static text is copied as is, so HTML entities like `&middot;` pass through.'
+    examples:
+      - label: 'Void and empty elements'
+        code: |
+          <meta charset="UTF-8">
+          <input class="ui-field-input" name="title" required />
+          <span class="dot" />          <!-- written <span class="dot"></span> -->
+          <textarea class="ui-field-input" name="text" rows="2"></textarea>
+    pitfalls:
+      - wrong: '<div>hi'
+        right: '<div>hi</div>'
+        why: 'An unclosed element is a compile error, not closed silently.'
+    see_also:
+      - cxy:@cxyml#syntax/whitespace
+      - cxy:@cxyml#syntax/script-style
+      - cxy:@cxyml#components/tags-and-props
+  - key: cxy:@cxyml#syntax/whitespace
+    category: syntax
+    title: 'Whitespace normalisation of static text'
+    keywords:
+      - 'whitespace'
+      - 'space'
+      - 'trim'
+      - 'pre'
+    intent:
+      - 'missing space in cxyml output'
+      - 'cxyml collapses whitespace'
+      - 'space before if directive lost'
+      - 'pre whitespace cxyml'
+    summary: 'Static text is collapsed and trimmed at compile time, except in pre, textarea, script and style; interpolated values are never altered.'
+    rules:
+      - 'Runs of whitespace collapse to one space.'
+      - 'Text starting with a newline (indentation) loses its leading whitespace; the first text of a body is always trimmed at the start.'
+      - 'Trailing whitespace is kept before `{{ expr }}` or an opening tag, and before a directive (`{{ if }}`, `{{ else }}`, `{{ /if }}`, `{{ for }}`, `{{ /for }}`) when it has no line break; before a closing tag it is dropped.'
+      - 'Whitespace-only text is dropped, except between two `{{ expr }}`, or between an item and a directive on the same line, where it becomes one space.'
+      - 'In `<pre>` and `<textarea>` static text is kept exactly; `<script>` and `<style>` content is raw text.'
+    examples:
+      - label: 'A space before a directive on the same line is kept'
+        code: |
+          <p>Spent {{ if paid }}$5{{ /if }}</p>     <!-- Spent $5 -->
+          <p>
+              Spent
+              {{ if paid }}$5{{ /if }}
+          </p>                                   <!-- Spent$5: the line break is indentation -->
+    pitfalls:
+      - wrong: |
+          <p>Spent
+              {{ if paid }}$5{{ /if }}</p>
+        right: '<p>Spent {{ if paid }}$5{{ /if }}</p>'
+        why: 'Whitespace that contains a line break before a directive is indentation and is dropped; keep the space on the same line.'
+    see_also:
+      - cxy:@cxyml#syntax/elements
+      - cxy:@cxyml#escaping/interpolation
+  - key: cxy:@cxyml#syntax/script-style
+    category: syntax
+    title: 'Script and style blocks are raw text'
+    keywords:
+      - '<script>'
+      - '<style>'
+      - 'raw text'
+    intent:
+      - 'javascript inside cxyml template'
+      - 'inline script in cxyml'
+      - 'css in cxyml template'
+    summary: '`<script>` and `<style>` content is copied verbatim up to the closing tag: no tags, no interpolation, no escaping, no whitespace folding.'
+    rules:
+      - 'Inside `<script>`/`<style>`, `<` is just a character and `{{ ... }}` is written literally.'
+      - 'The content ends at the first `</script` (or `</style`), any case; a missing closing tag is `<script> is not closed`.'
+      - 'To pass data to a script, put it in a `data-*` attribute or a JSON block written with `os << ...` (ui-kit json-block.cxy), not with `{{ }}` inside the script.'
+    examples:
+      - label: 'Inline script'
+        code: |
+          <script>
+              if (a < b) { document.body.dataset.ready = "1"; }
+          </script>
+    pitfalls:
+      - wrong: '<script>var id = "{{ _id }}";</script>'
+        right: '<div data-id={{ _id }}></div><script src="/app.js"></script>'
+        why: 'Interpolation is not expanded inside a script; read the value from a data attribute.'
+    see_also:
+      - cxy:@cxyml#syntax/elements
+      - cxy:@cxyml#escaping/unsafe-contexts
+  - key: cxy:@cxyml#escaping/interpolation
+    category: escaping
+    title: '{{ expr }} interpolation and HTML escaping'
+    keywords:
+      - '{{ }}'
+      - _xmlStream
+      - CxymlOutputStream
+      - escape
+    intent:
+      - output a variable in cxyml
+      - is cxyml interpolation escaped
+      - html escape in cxyml template
+    summary: '`{{ expr }}` holds any Cxy expression; in text and in `name={{ expr }}` attributes it is written through an
+      escaping stream.'
+    rules:
+      - The text between `{{` and `}}` is parsed by the Cxy parser in the method's scope (fields, locals, calls, `f""` strings,
+        `*opt`).
+      - When a template has dynamic content the plugin declares `var _xmlStream = CxymlOutputStream(os)` and writes each value
+        as `_xmlStream << expr`.
+      - '`CxymlOutputStream` replaces `&` `<` `>` `"` `''` with `&amp;` `&lt;` `&gt;` `&quot;` `&#39;`; everything the value
+        writes, including a type''s `str(os)` output, is escaped.'
+      - A view inside `{{ }}` is not rendered as HTML; use `<@insert view={{ v }} />`.
+      - The end `}}` is found by brace counting that skips string and char literals, so `{{ f(x, {}) }}`, `{{ x == "{" }}`
+        and `{{ "}}" }}` work.
+      - '`htmlEscape(os, value)` is the same escaping as a function for hand-written `render` code; it accepts strings, numbers,
+        bools and optionals.'
+    examples:
+      - label: Text and attribute interpolation (migent inbox.cxy)
+        code: |
+          <span class="migent-row-meta migent-mono">{{ _meta }}</span>
+          <button class="ui-btn" type="button" data-action="answer" data-ask-id={{ _askId }} data-key={{ _key }}>Answer…</button>
+    see_also:
+      - cxy:@cxyml#escaping/unsafe-contexts
+      - cxy:@cxyml#attributes/forms
+      - cxy:@cxyml#components/insert
+  - key: cxy:@cxyml#escaping/unsafe-contexts
+    category: escaping
+    title: 'Where cxyml does not escape, or escaping is not enough'
+    keywords:
+      - 'XSS'
+      - 'href'
+      - 'javascript:'
+      - 'raw'
+      - 'isSafeUrl'
+      - 'onclick'
+    intent:
+      - 'is cxyml safe against xss'
+      - 'user input in href'
+      - 'unescaped output in cxyml'
+    summary: 'Text, attribute values and unnamed attributes are escaped or filtered; URLs and hand-written `str(os)` attribute writers are the gaps.'
+    rules:
+      - '`href={{ url }}` is entity-escaped but `javascript:` URLs pass; validate URLs (ui-kit uses `isSafeUrl`). The element classes (`A`, `Img`, `View.render`) drop a URL attribute that cxyml''s `isSafeUrl(strview)` refuses.'
+      - '`on*={{ x }}` (and `{{ }}` inside a quoted `on*` value) is a compile error: entities are decoded before the handler runs.'
+      - '`<script>` and `<style>` are raw text, so nothing is interpolated into them.'
+      - 'Unnamed attributes: strings become flag names with invalid name bytes dropped; tuple and name/value names are filtered and values escaped. A struct or class with only `str(os)` is written raw and must escape its own data (ui-kit `HxLabel` calls `htmlEscape`).'
+      - '`Text` and `View.render` escape text and attribute values and filter attribute names.'
+    examples:
+      - label: 'Guard an href before writing it (ui-kit pagination.cxy)'
+        code: |
+          var nextSafe = !moreMode && _props.safeLink(&_props.nextHref)
+          cxyml::render("""
+              {{ if nextSafe }}
+                  <a class="ui-pagination-link" href={{ _props.nextHref }}>Next</a>
+              {{ /if }}
+          """)
+    pitfalls:
+      - wrong: '<a onclick={{ js }}>'
+        right: '<a data-action={{ action }}>'
+        why: 'A dynamic event handler is refused at compile time; pass data and handle it in a script.'
+      - wrong: 'const func `str`(os: &OutputStream) { os << " title=\"" << _title << "\"" }'
+        right: |
+          const func name(os: &OutputStream) { os << "title" }
+          const func value(os: &OutputStream) { os << _title }
+        why: 'A `str`-only attribute writer is written raw; the name/value form is filtered and escaped for you.'
+    see_also:
+      - cxy:@cxyml#escaping/interpolation
+      - cxy:@cxyml#attributes/custom-expressions
+  - key: cxy:@cxyml#attributes/forms
+    category: attributes
+    title: 'Static, dynamic and flag attributes'
+    keywords:
+      - 'attr="x"'
+      - 'attr={{ }}'
+      - 'flag'
+    intent:
+      - 'dynamic attribute value in cxyml'
+      - 'class attribute from variable'
+      - 'boolean attribute cxyml'
+    summary: 'An attribute is `name="static"`, `name="text {{ expr }}"`, `name={{ expr }}`, a bare flag, or an unnamed `{{ expr }}`.'
+    rules:
+      - '`name="v"` or `name=''v''` is written ` name="v"`; a `"` inside the value becomes `&quot;`, other text (entities included) is copied.'
+      - '`name="a {{ expr }} b"` on a built-in element writes the text with each `{{ expr }}` escaped; directives are not allowed inside.'
+      - '`name={{ expr }}` writes ` name="` + escaped value + `"`.'
+      - 'A bare `name` writes ` name`.'
+      - 'Unquoted values (`a=b`) are an error: `expected a quoted string or ''{{ expr }}'' as the value of ''a''`.'
+      - 'A dynamic value on an `on*` attribute is a compile error.'
+    examples:
+      - label: 'Mixed attribute forms (ui-kit tabs.cxy)'
+        code: |
+          <div
+              class="ui-tabs-list {{ extra }}"
+              role="tablist"
+              aria-label={{ strOrDefault(&_props.label, "Tabs") }}
+              data-on="click:onTabClick keydown:onTabKeyDown">
+    pitfalls:
+      - wrong: '<span class="{{ if on }}on{{ /if }}">'
+        right: '<span class={{ on ? "on" : "" }}>'
+        why: 'Directives cannot be used inside a quoted value; compute the value in an expression.'
+    see_also:
+      - cxy:@cxyml#attributes/custom-expressions
+      - cxy:@cxyml#escaping/interpolation
+  - key: cxy:@cxyml#attributes/custom-expressions
+    category: attributes
+    title: Unnamed {{ expr }} attributes and renderAttribute
+    keywords:
+      - renderAttribute
+      - cxymlRenderAttribute
+      - name/value
+      - tuple
+    intent:
+      - conditional attribute in cxyml
+      - spread attributes cxyml
+      - custom attribute struct
+    summary: A bare `{{ expr }}` inside a tag calls `renderAttribute(os, _xmlStream, expr)`, which writes by type.
+    rules:
+      - 'Optional: written only when present. Pointer: written only when not null.'
+      - 'Struct with `const func name(os)` and `const func value(os)`: ` name="value"` with the name filtered and the value
+        escaped; if it has `!!`, nothing when false.'
+      - 'String (`String`, `strview`, `string`): ` ` + one or more flag names, nothing when null or empty. Bytes that cannot be
+        in a name (control, space except as a separator, `"`, `''`, `<`, `>`, `/`, `=`, `&`, backtick) are dropped.'
+      - 'Other struct/class: ` ` + its `str(os)` output **raw**, the trusted path for hand-written writers; with `!!`, only when
+        true.'
+      - '2-tuple `(name, value)`: ` name="value"` with the name filtered and the value escaped.'
+      - 'Any other type is a compile error: `cxyml: unsupported custom attribute type`.'
+      - On a component tag, an unnamed attribute is a compile error.
+    examples:
+      - label: A name/value attribute struct (ui-kit pagination.cxy)
+        code: |
+          struct HxMode {
+              _mode: &String
+              func `init`(mode: &String) { _mode = mode }
+              const func `!!`() => _mode != null && !_mode.empty() && _mode == "outer"
+              const func name(os: &OutputStream): void { os << "mode" }
+              const func value(os: &OutputStream): void { os << "outer" }
+          }
+          // <@record:ui-pagination target={{ _props.target }} {{ HxMode(&_props.mode) }}>
+    pitfalls:
+      - wrong: <div {{ f"data-id=\"{id}\"" }}>
+        right: <div {{ ("data-id", &id) }}>
+        why: A string is only flag names, so `=` and quotes are dropped; the tuple form writes a valued attribute.
+    see_also:
+      - cxy:@cxyml#attributes/when
+      - cxy:@cxyml#attributes/hx-helpers
+      - cxy:@cxyml#escaping/unsafe-contexts
+  - key: cxy:@cxyml#attributes/when
+    category: attributes
+    title: when(cond, value) for conditional attributes
+    keywords:
+      - when
+      - optional
+      - disabled
+    intent:
+      - add attribute only if condition
+      - conditional disabled attribute
+      - conditional id attribute
+    summary: '`when(cond, value)` returns `value` as `T?` when `cond` is true and `null` otherwise; as an unnamed attribute
+      it writes nothing when null.'
+    rules:
+      - 'Signature: `pub func when[T](cond: bool, value: T): T?` (src/view.cxy).'
+      - '`when(c, "disabled")` writes ` disabled` (a flag name, filtered).'
+      - '`when(c, ("id", &x))` writes ` id="x"` with `x` escaped.'
+      - Import it from `@cxyml` alongside `View`.
+    examples:
+      - label: Conditional attributes (ui-kit tabs.cxy, overlays.cxy)
+        code: |
+          <button class="ui-tabs-tab" type="button" {{ when(entry.0.disabled, "disabled") }}>
+          <div class="ui-popover-panel" popover="auto" {{ when(!!_props.id, ("id", &panelId)) }}>
+    pitfalls:
+      - wrong: disabled={{ when(off, "disabled") }}
+        right: '{{ when(off, "disabled") }}'
+        why: '`when` is meant for the unnamed attribute slot, where a null result writes nothing.'
+    see_also:
+      - cxy:@cxyml#attributes/custom-expressions
+      - cxy:@cxyml#control-flow/if
+  - key: cxy:@cxyml#attributes/hx-helpers
+    category: attributes
+    title: HxNotEmpty and attribute helper structs
+    keywords:
+      - HxNotEmpty
+      - HxClass
+      - HxVariant
+      - Quote
+    intent:
+      - write attribute only when string not empty
+      - merge class names cxyml
+      - ui-kit attribute helpers
+    summary: 'Name/value structs package attribute logic: cxyml ships `HxNotEmpty`; ui-kit adds `HxClass`, `HxVariant` and
+      others.'
+    rules:
+      - '`HxNotEmpty(name, &value)` writes ` name="value"` (escaped) only when the string is not null or empty.'
+      - ui-kit `HxClass("ui-card", &_props.className)` writes `class="ui-card <extra>"`, and nothing when both are empty.
+      - ui-kit `HxVariant(&variant)` writes `data-variant` only for `info`, `success`, `warning`, `danger` (or a fallback).
+      - To write your own, define `const func name(os)`, `const func value(os)` and optionally `` const func `!!`() ``.
+    examples:
+      - label: Badge with helper attributes (ui-kit display.cxy)
+        code: |
+          <span {{ HxClass("ui-badge", &_props.className) }} {{ HxVariant(&_props.variant) }}>{{ if _props.text != null }}{{ _props.text }}{{ /if }}</span>
+    pitfalls:
+      - wrong: class={{ HxClass("ui-badge", &cls) }}
+        right: '{{ HxClass("ui-badge", &cls) }}'
+        why: A helper struct writes its own name and value; put it in the unnamed slot.
+    see_also:
+      - cxy:@cxyml#attributes/custom-expressions
+  - key: cxy:@cxyml#components/tags-and-props
+    category: components
+    title: Component tags and props={{ }}
+    keywords:
+      - component
+      - props
+      - uppercase
+      - setParent
+    intent:
+      - use a component in cxyml
+      - pass props to component
+      - component attribute order
+      - component children not rendered
+    summary: An uppercase tag constructs the class with its attribute values as positional arguments, sets its parent and
+      renders it.
+    rules:
+      - '`<Comp a={{ x }} b="y" />` becomes `{ var _cxymlN = Comp(x, "y"); _cxymlN.setParent(this); _cxymlN.render(os) }`.'
+      - 'Attribute names are ignored: values are passed in the order written, so they must match the constructor''s parameter
+        order.'
+      - Static values are plain string literals; `{{ }}` values are passed as written (write `&x` to pass a reference).
+      - Flag attributes, unnamed `{{ }}` attributes, `{{ }}` inside a quoted value and children of a component tag are compile
+        errors (they used to be dropped silently).
+      - 'ui-kit and migent components take one props struct: `<Card props={{ projects }} />`.'
+      - Pass content into a component as a view in its props and render it with `<@insert>`.
+    examples:
+      - label: Props struct and positional args (migent inbox.cxy, ui-kit pagination.cxy)
+        code: |
+          var header = PageHeaderProps{ title: "Inbox".S, subtitle: "What needs you, across every project.".S, actions: AddProjectButton() }
+          cxyml::render("""
+              <PageHeader props={{ header }} />
+              <PaginationNav props={{ &_props }} />
+              <Icon name="chevron-left" size={{16}} />
+          """)
+          // Icon has `init`(name: String, size: u64, label: String = null, className: String = null)
+    pitfalls:
+      - wrong: <Card><p>Body</p></Card>
+        right: |-
+          var props = CardProps{ title: "T".S, body: Body() }
+          <Card props={{ props }} />
+        why: 'Component children are a compile error: `<Card> is a component and its children would not be rendered`.'
+      - wrong: <Icon size={{16}} name="menu" />
+        right: <Icon name="menu" size={{16}} />
+        why: Arguments are positional in attribute order; names do not reorder them.
+    see_also:
+      - cxy:@cxyml#components/insert
+      - cxy:@cxyml#views/view-model
+      - cxy:@cxyml#components/record-action
+  - key: cxy:@cxyml#components/insert
+    category: components
+    title: <@insert view={{ expr }} /> renders an existing view
+    keywords:
+      - '@insert'
+      - view
+      - slot
+      - children
+    intent:
+      - render a child view passed in props
+      - insert a view into a template
+      - slot content cxyml
+    summary: '`<@insert view={{ v }} />` sets the view''s parent to `this` and calls `v.render(os)` at that point.'
+    rules:
+      - It becomes `{ var _cxymlN = v; _cxymlN.setParent(this); _cxymlN.render(os) }`.
+      - '`view={{ expr }}` is required; without it the error is `<@insert> requires a ''view={{ expr }}'' attribute`. Any other
+        attribute is an error.'
+      - Write it `<@insert view={{ v }} />`, `<@insert view={{ v }}>` or `<@insert view={{ v }}></@insert>`; only `</@insert>`
+        is consumed after it.
+      - Guard nullable views with `{{ if v != null }}`.
+    examples:
+      - label: Optional content slot (ui-kit shell.cxy)
+        code: |
+          <main class="ui-shell-content">{{ if _props.content != null }}<@insert view={{ _props.content }} />{{ /if }}</main>
+    pitfalls:
+      - wrong: '{{ _child }}'
+        right: <@insert view={{ _child }} />
+        why: '`{{ }}` writes through the escaping stream; it does not render a view.'
+    see_also:
+      - cxy:@cxyml#components/tags-and-props
+      - cxy:@cxyml#views/ssr-page-component
+  - key: cxy:@cxyml#components/record-action
+    category: components
+    title: <@record:tag> and the action hook
+    keywords:
+      - '@record'
+      - '@action'
+      - action
+      - SsrRoot
+      - custom element
+    intent:
+      - register a custom element js module
+      - what does @record do
+      - action hook cxyml
+    summary: '`<@id:tag ...>` writes `<tag ...>` and first calls `this.action("id", "tag")`; ui-kit uses `@record` to collect
+      custom-element tags.'
+    rules:
+      - The open tag `<@id:tag>` emits `this.action("id", "tag")` before the element, then a normal `<tag ...>`.
+      - Close it with `</@id:tag>` or `</tag>`.
+      - '`ViewBase.action(id, tag)` is a virtual no-op by default; it works on component tags too.'
+      - '`SsrPageComponent.action` forwards `record` to the response `SsrRoot`, which adds the tag to a set so the page loads
+        that element''s JS module.'
+      - Without a root (a component rendered alone), nothing is recorded.
+    examples:
+      - label: Recording a custom element (migent inbox.cxy)
+        code: |
+          <@record:migent-inbox>
+              <section class="migent-section" aria-labelledby="needs-you-heading">
+                  <NeedsRegion props={{ _props }} />
+              </section>
+          </@record:migent-inbox>
+    pitfalls:
+      - wrong: <ui-tabs>...</ui-tabs>
+        right: <@record:ui-tabs>...</@record:ui-tabs>
+        why: Without `@record` the tag is not recorded and its module is not loaded.
+    see_also:
+      - cxy:@cxyml#views/ssr-page-component
+      - cxy:@cxyml#components/tags-and-props
+  - key: cxy:@cxyml#control-flow/if
+    category: control-flow
+    title: '{{ if }} / {{ else if }} / {{ else }} / {{ /if }}'
+    keywords:
+      - if
+      - else if
+      - else
+      - /if
+    intent:
+      - conditional rendering in cxyml
+      - if else in template
+      - else if cxyml
+    summary: '`{{ if cond }}` ... `{{ else if cond }}` ... `{{ else }}` ... `{{ /if }}` becomes a Cxy if/else chain.'
+    rules:
+      - The condition is any Cxy expression; branches may contain elements, text, loops, components and nested ifs.
+      - '`if`, `else`, `for` are directives only when followed by whitespace or `}`; `{{ if(x) }}` is parsed as an expression.'
+      - 'An empty condition is an error: `empty condition in ''{{ if }}'' / ''{{ else if }}''`.'
+      - '`{{ else }}` or `{{ /if }}` with no open if: `''{{ else }}'' without a matching opening directive`.'
+      - 'A missing `{{ /if }}`: `''{{ if }}'' is not closed: expected ''{{ /if }}'' before a closing tag` (or `before the end of
+        the markup`), reported at the `{{ if }}`.'
+      - Directives belong between elements, not inside a tag; use `when(...)` there.
+    examples:
+      - label: Nested if/else (ui-kit pagination.cxy)
+        code: |
+          {{ if moreMode }}
+              {{ if hasSummary }}
+                  <span class="ui-pagination-summary">{{ _props.summary }}</span>
+              {{ /if }}
+          {{ else }}
+              {{ if prevSafe }}
+                  <a class="ui-pagination-link" href={{ _props.prevHref }}>Previous</a>
+              {{ else }}
+                  <span class="ui-pagination-link" aria-disabled="true">Previous</span>
+              {{ /if }}
+          {{ /if }}
+    pitfalls:
+      - wrong: <div {{ if on }}hidden{{ /if }}>
+        right: <div {{ when(!on, "hidden") }}>
+        why: 'A directive inside a tag is a compile error: `''{{ if }}'' cannot be used inside a tag`.'
+    see_also:
+      - cxy:@cxyml#control-flow/for
+      - cxy:@cxyml#attributes/when
+      - cxy:@cxyml#errors/diagnostics
+  - key: cxy:@cxyml#control-flow/for
+    category: control-flow
+    title: '{{ for x in xs }} loops (x.0 is the element)'
+    keywords:
+      - for
+      - in
+      - /for
+      - x.0
+      - tuple
+    intent:
+      - loop over a vector in cxyml
+      - for loop template
+      - loop index in cxyml
+    summary: '`{{ for x in xs }}` ... `{{ /for }}` becomes `for (var x in xs) { ... }`; the single loop variable is a tuple
+      whose `.0` is the element.'
+    rules:
+      - Use `x.0` for the element; Cxy's single-variable `for` binds a tuple.
+      - Exactly one name before `in`; `{{ for x, i in xs }}` fails with `expected 'in' after loop variable`.
+      - The range is any Cxy expression (`table&.styles()`, `_props.items`).
+      - 'A missing `{{ /for }}` is reported as `''{{ for }}'' is not closed: expected ''{{ /for }}'' before ...` at the `{{ for }}`.'
+    examples:
+      - label: Loop over items (ui-kit tabs.cxy, migent task.cxy)
+        code: |
+          {{ for entry in _props.items }}
+              <button class="ui-tabs-tab" type="button" data-tab={{ strOrDefault(&entry.0.id) }}>{{ strOrDefault(&entry.0.label) }}</button>
+          {{ /for }}
+
+          <pre class="migent-diff migent-mono">{{ for line in _lines }}<span data-kind={{ line.0.kind }}>{{ line.0.text }}</span>{{ /for }}</pre>
+    pitfalls:
+      - wrong: '{{ for post in _posts }}<p>{{ post.title }}</p>{{ /for }}'
+        right: '{{ for post in _posts }}<p>{{ post.0.title }}</p>{{ /for }}'
+        why: The loop variable is a tuple; the element is `.0`.
+    see_also:
+      - cxy:@cxyml#control-flow/if
+  - key: cxy:@cxyml#views/view-model
+    category: views
+    title: ViewBase and View
+    keywords:
+      - ViewBase
+      - View
+      - render
+      - setParent
+      - rootParent
+      - action
+    intent:
+      - what is a cxyml view
+      - write a cxyml component class
+      - parent of a view
+    summary: Components are classes deriving from `View` (or ui-kit's `SsrPageComponent`) that override `render(os)`.
+    rules:
+      - '`ViewBase`: attribute map (`setAttribute`, `getAttribute`, `setClass`, `addClass`, `setId`), parent links (`setParent`,
+        `parent()`, `rootParent()`), `virtual action(id, tag)` (no-op), and abstract `virtual render(os: &OutputStream)`.'
+      - '`rootParent()` walks to the topmost ancestor and caches it.'
+      - '`View: ViewBase` adds children (`addChild`, `removeChild`, `clearChildren`, `childrenCount`), `_tag`, `renderToString()`,
+        and a default `render` writing `<tag attrs>children</tag>`; a void tag writes `<tag attrs />`, a view with no tag only
+        its children.'
+      - '`View.render` filters attribute names, escapes values and drops unsafe URL attributes (`renderAttributes`); `Text`
+        escapes its content.'
+      - '`setParent` clears the cached `rootParent()`.'
+      - The plugin calls `setParent(this)` on every component and inserted view, building the parent chain during rendering.
+    examples:
+      - label: A minimal component
+        code: |
+          import plugin "cxyml" as cxyml
+          import { View } from "@cxyml"
+
+          pub class Greeting: View {
+              - _name: String
+
+              func `init`(name: String) { _name = &&name }
+
+              @override
+              func render(os: &OutputStream): void {
+                  cxyml::render("""<h1>Hello, {{ _name }}!</h1>""")
+              }
+          }
+    pitfalls:
+    see_also:
+      - cxy:@cxyml#views/ssr-page-component
+      - cxy:@cxyml#components/tags-and-props
+  - key: cxy:@cxyml#views/ssr-page-component
+    category: views
+    title: SsrPageComponent and SsrRoot (ui-kit)
+    keywords:
+      - SsrPageComponent
+      - SsrRoot
+      - Ssr
+      - '@page'
+      - moduleTable
+    intent:
+      - base class for ui-kit components
+      - how ui-kit collects custom element tags
+      - page component migent
+    summary: 'ui-kit''s `SsrPageComponent: View` forwards `record` actions to the per-request `SsrRoot` reached through `rootParent()`.'
+    rules:
+      - For each request, `Ssr` creates `SsrRoot()`, calls `setParent(&root)` on the page (or its layout), and renders into
+        the response body.
+      - '`SsrPageComponent.action("record", tag)` forwards to the root; `SsrRoot.action` adds the tag to a `HashSet[strview]`.'
+      - '`moduleTable()` and `recorded()` return the root''s table and tag set, or null without a root.'
+      - Pages are `SsrPageComponent` classes with `@page("path")`, `type Props`, and a static `process` that returns the props
+        (or a `Model[Props, LayoutProps]`).
+    examples:
+      - label: A migent page (inbox.cxy, shortened)
+        code: |
+          @page("/")
+          pub class InboxPage: SsrPageComponent {
+              type Props = InboxPageProps
+              _props: InboxPageProps
+
+              func `init`(props: InboxPageProps) { _props = &&props }
+
+              @override
+              func render(os: &OutputStream): void {
+                  var header = PageHeaderProps{ title: "Inbox".S, subtitle: "What needs you, across every project.".S, actions: AddProjectButton() }
+                  cxyml::render("""
+                      <@record:migent-projects>
+                          <div class="ui-stack">
+                              <PageHeader props={{ header }} />
+                              <NeedsRegion props={{ _props }} />
+                          </div>
+                      </@record:migent-projects>
+                  """)
+              }
+          }
+    pitfalls:
+      - wrong: 'class MyWidget: View  // renders <ui-copy-field>'
+        right: 'class MyWidget: SsrPageComponent'
+        why: Only `SsrPageComponent` forwards `record` to the root; a plain `View` ignores it.
+    see_also:
+      - cxy:@cxyml#components/record-action
+      - cxy:@cxyml#views/view-model
+  - key: cxy:@cxyml#errors/diagnostics
+    category: errors
+    title: 'cxyml compile errors and what they mean'
+    keywords:
+      - 'error'
+      - 'not closed'
+      - 'mismatched'
+      - 'unterminated'
+    intent:
+      - 'cxyml compile error meaning'
+      - 'unterminated template directive'
+      - 'cxyml element is not closed'
+    summary: 'Markup errors are reported at the template location, with tokens named; the first error stops the template.'
+    rules:
+      - '`mismatched closing tag: expected ''</a>'' but found ''</b>''`: closing tag does not match.'
+      - '`<div> is not closed; expected ''</div>''` and `closing tag has no matching opening tag`.'
+      - '`''{{ if }}'' is not closed: expected ''{{ /if }}'' before a closing tag` (or `before the end of the markup`); the same for `{{ for }}`.'
+      - '`''{{ else }}'' without a matching opening directive`: stray branch or closer.'
+      - '`''{{ if }}'' cannot be used inside a tag; for a conditional attribute write {{ when(cond, "name") }}`.'
+      - '`unterminated template directive ''{{ ... }}''`: missing `}}`.'
+      - '`expected a quoted string or ''{{ expr }}'' as the value of ''a''`: unquoted value like `a=b`.'
+      - '`<Card> is a component and its children would not be rendered`, and the component errors for flag, unnamed and quoted-`{{ }}` attributes.'
+      - '`''onclick'' cannot take a dynamic value`.'
+      - '`<@insert> requires a ''view={{ expr }}'' attribute` and `<@insert> takes only one attribute`.'
+      - 'Any other mismatch reads `expected X but found Y`. Errors inside an expression are reported by the Cxy compiler.'
+    examples:
+      - label: 'A missing closer'
+        code: |
+          <div>{{ if ok }}<p>yes</p></div>
+          // error: cxyml: '{{ if }}' is not closed: expected '{{ /if }}' before a closing tag
+    pitfalls:
+      - wrong: '<ul>{{ for x in xs }}<li>{{ x.0 }}</li></ul>'
+        right: '<ul>{{ for x in xs }}<li>{{ x.0 }}</li>{{ /for }}</ul>'
+        why: 'An unclosed directive is reported at its opening `{{ for }}`.'
+    see_also:
+      - cxy:@cxyml#control-flow/if
+      - cxy:@cxyml#control-flow/for
+      - cxy:@cxyml#syntax/elements
