@@ -190,8 +190,8 @@ pub class CxymlOutputStream : OutputStream {
         _names = 0
     }
 
-    // Writes the bytes of an attribute name: valid name bytes pass, whitespace becomes one space in list mode,
-    // anything else is dropped. Returns `size` (all input is consumed).
+    /// Writes the bytes of an attribute name: valid name bytes pass, whitespace becomes one space in list mode,
+    /// anything else is dropped. Returns `size` (all input is consumed).
     func appendName(p: ^const char, size: u64): u64 {
         var start: u64 = 0
         for i in 0..size {
@@ -256,8 +256,8 @@ pub class CxymlOutputStream : OutputStream {
     }
 }
 
-// Global macro — instantiates CxymlOutputStream from any module without an import.
-// The plugin emits `var _xmlStream = cxymlOutputStream(os)` at the top of a render with dynamic content.
+/// Global macro — instantiates CxymlOutputStream from any module without an import.
+/// The plugin emits `var _xmlStream = cxymlOutputStream(os)` at the top of a render with dynamic content.
 macro cxymlOutputStream(OS) = (module.CxymlOutputStream(OS!))
 
 // ============================================================================
@@ -366,8 +366,8 @@ pub func renderAttribute[T](os: &OutputStream, xmlStream: &CxymlOutputStream, va
     }
 }
 
-// Global macro — the plugin emits `cxymlRenderAttribute(os, _xmlStream, expr)` for each unnamed `{{ expr }}`
-// inside a tag; it calls renderAttribute in this module.
+/// Global macro — the plugin emits `cxymlRenderAttribute(os, _xmlStream, expr)` for each unnamed `{{ expr }}`
+/// inside a tag; it calls renderAttribute in this module.
 macro cxymlRenderAttribute(OS, XMLSTREAM, ARGS) = (module.renderAttribute(OS!, XMLSTREAM!, ARGS!))
 
 // ============================================================================

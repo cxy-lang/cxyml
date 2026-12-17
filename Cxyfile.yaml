@@ -21,8 +21,12 @@ builds:
 
 dependencies: []
 
+dev-dependencies:
+  - name: cxy-core
+    path: ../cxy-core
+
 tests:
-  - file: "src/**/*.cxy"
+  - file: "src/*.cxy"
   - file: "tests/render/*.cxy"
 
 scripts:
@@ -55,6 +59,20 @@ scripts:
     command: |
       cxy build --plugin {{SOURCE_DIR}}/src/plugin/index.c \
         --build-dir {{BUILD_DIR}} -o cxyml
+  build-plugin2:
+    inputs:
+      - "src/plugin2/**/*.cxy"
+    outputs:
+      - "{{BUILD_DIR}}/plugins/cxyml2"
+    command: |
+      mkdir -p {{BUILD_DIR}}/plugins
+      cxy build --plugin {{SOURCE_DIR}}/src/plugin2/index.cxy \
+        --build-dir {{BUILD_DIR}}/plugins -o cxyml2
+  test-plugin2:
+    command: |
+      cxy test {{SOURCE_DIR}}/src/plugin2/lexer.cxy
+      cxy test {{SOURCE_DIR}}/src/plugin2/parser.cxy
+      cxy test {{SOURCE_DIR}}/src/plugin2/codegen.cxy
 
 
 install:
@@ -65,3 +83,11 @@ install:
         - "src/plugin/**/*.c"
         - "src/plugin/**/*.h"
     required: true
+
+install-dev:
+  - name: cxyml2
+    plugin:
+      entry: src/plugin2/index.cxy
+      inputs:
+        - "src/plugin2/**/*.cxy"
+    required: false

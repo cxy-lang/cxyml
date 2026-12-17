@@ -52,8 +52,9 @@ entries:
       - load a template from a .cxyml file
       - where does cxyml write output
       - cxyml render outside render method
-    summary: '`cxyml::render` takes inline markup or a `.cxyml` path, writes to `os` by default or to an explicit stream variable,
-      and expands in place into a block of statements.'
+    summary: '`cxyml::render` (imported via `setup/plugin-import`) takes inline markup or a `.cxyml` path, writes to `os`
+      from `View.render(os)` (`views/view-model`) by default or to an explicit stream variable, and expands in place into a
+      block of statements.'
     rules:
       - 'One argument: `cxyml::render("""markup""")` writes to the identifier `os`, resolved from the enclosing scope (normally
         `render(os: &OutputStream)`).'
@@ -98,6 +99,7 @@ entries:
         why: The stream argument is cloned into every write, so only identifiers and paths are accepted.
     see_also:
       - cxy:@cxyml#setup/plugin-import
+      - cxy:@cxyml#views/view-model
       - cxy:@cxyml#syntax/elements
   - key: cxy:@cxyml#syntax/elements
     category: syntax
@@ -235,6 +237,7 @@ entries:
           <span class="migent-row-meta migent-mono">{{ _meta }}</span>
           <button class="ui-btn" type="button" data-action="answer" data-ask-id={{ _askId }} data-key={{ _key }}>Answer…</button>
     see_also:
+      - cxy:@cxyml#setup/render-call
       - cxy:@cxyml#escaping/unsafe-contexts
       - cxy:@cxyml#attributes/forms
       - cxy:@cxyml#components/insert
@@ -475,7 +478,8 @@ entries:
       - render a child view passed in props
       - insert a view into a template
       - slot content cxyml
-    summary: '`<@insert view={{ v }} />` sets the view''s parent to `this` and calls `v.render(os)` at that point.'
+    summary: '`<@insert view={{ v }} />` renders an existing `View` (`views/view-model`, typically passed via component props
+      in `components/tags-and-props`), setting its parent to `this` and calling `v.render(os)` at that point.'
     rules:
       - It becomes `{ var _cxymlN = v; _cxymlN.setParent(this); _cxymlN.render(os) }`.
       - '`view={{ expr }}` is required; without it the error is `<@insert> requires a ''view={{ expr }}'' attribute`. Any other
@@ -493,6 +497,7 @@ entries:
         why: '`{{ }}` writes through the escaping stream; it does not render a view.'
     see_also:
       - cxy:@cxyml#components/tags-and-props
+      - cxy:@cxyml#views/view-model
       - cxy:@cxyml#views/ssr-page-component
   - key: cxy:@cxyml#components/record-action
     category: components
@@ -507,8 +512,8 @@ entries:
       - register a custom element js module
       - what does @record do
       - action hook cxyml
-    summary: '`<@id:tag ...>` writes `<tag ...>` and first calls `this.action("id", "tag")`; ui-kit uses `@record` to collect
-      custom-element tags.'
+    summary: '`<@id:tag ...>` writes `<tag ...>` and first calls `this.action("id", "tag")` (`ViewBase.action` in `views/view-model`);
+      ui-kit''s `SsrPageComponent` (`views/ssr-page-component`) uses `@record` to collect custom-element tags.'
     rules:
       - The open tag `<@id:tag>` emits `this.action("id", "tag")` before the element, then a normal `<tag ...>`.
       - Close it with `</@id:tag>` or `</tag>`.
@@ -530,6 +535,7 @@ entries:
         why: Without `@record` the tag is not recorded and its module is not loaded.
     see_also:
       - cxy:@cxyml#views/ssr-page-component
+      - cxy:@cxyml#views/view-model
       - cxy:@cxyml#components/tags-and-props
   - key: cxy:@cxyml#control-flow/if
     category: control-flow
@@ -705,6 +711,8 @@ entries:
     see_also:
       - cxy:@cxyml#components/record-action
       - cxy:@cxyml#views/view-model
+      - cxy:@ui-kit#ssr/process
+      - cxy:@ui-kit#ssr/layouts
   - key: cxy:@cxyml#errors/diagnostics
     category: errors
     title: 'cxyml compile errors and what they mean'

@@ -1,0 +1,727 @@
+module cxyml2_parser
+
+// Markup parser for the native `cxyml2` plugin.
+//
+// Builds a self-contained `CxymlDoc` (flat node/attr tables) from the token
+// stream produced by `CxymlLexer`, matching the exact grammar, whitespace
+// folding, void/raw/preformatted tag rules, and diagnostics of the C plugin.
+
+import { Vector } from "stdlib/vector.cxy"
+import {
+    NO_NODE,
+    isAsciiSpace, isVoidTag, isRawTextTag, isPreformattedTag,
+    CxymlLoc, DiagList, TokenKind, CxymlToken, tokenName,
+    CxymlNodeKind, CxymlAttr, CxymlNode, CxymlDoc
+} from "./types.cxy"
+import { CxymlLexer } from "./lexer.cxy"
+
+// Folds runs of ASCII whitespace into single spaces.
+// Drops leading whitespace when `trimLeading` is true OR text opens with `\n`/`\r`
+// (block indentation). Drops trailing space when `trimTrailing` is true.
+pub func normaliseText(src: strview, trimLeading: bool, trimTrailing: bool): String {
+    var out = String()
+    var inWs = trimLeading ||
+               (!src.empty() && (src.[0] == '\n' || src.[0] == '\r'))
+
+    var i = 0.u64
+    while i < src.size() {
+        var c = src.[i]
+        if isAsciiSpace(c) {
+            if !inWs {
+                out << ' '
+                inWs = true
+            }
+        } else {
+            out << c
+            inWs = false
+        }
+        i += 1
+    }
+
+    if trimTrailing && !out.empty() && out.view().[out.size() - 1] == ' ' {
+        var trimmed = String(out.view().substr(0, <i64>(out.size() - 1)))
+        return &&trimmed
+    }
+    return &&out
+}
+
+// True when `src` ends in ASCII whitespace containing no line break.
+pub func endsWithInlineSpace(src: strview): bool {
+    if src.empty() || !isAsciiSpace(src.[src.size() - 1]) {
+        return false
+    }
+    var i = src.size()
+    while i > 0 && isAsciiSpace(src.[i - 1]) {
+        var c = src.[i - 1]
+        if c == '\n' || c == '\r' {
+            return false
+        }
+        i -= 1
+    }
+    return true
+}
+
+enum StopKind : u8 {
+    EndFor,
+    IfBranch,
+    EndIf
+}
+
+class CxymlParser {
+    - _lexer: CxymlLexer;
+    - _doc: CxymlDoc;
+    - _diags: DiagList;
+    - _preserveWs: u32 = 0;
+    - _failed: bool = false;
+
+    func `init`(lexer: CxymlLexer, doc: CxymlDoc, diags: DiagList) {
+        _lexer = lexer
+        _doc = doc
+        _diags = diags
+    }
+
+    @inline - func src(): strview => _lexer.source()
+    @inline - func peek(): CxymlToken => _lexer.peek()
+    @inline - func next(): CxymlToken => _lexer.next()
+    @inline - func check(kind: TokenKind): bool => _lexer.check(kind)
+    @inline - func matchTok(kind: TokenKind, out: ^CxymlToken = null): bool =>
+        _lexer.matchTok(kind, out)
+
+    - func expect(kind: TokenKind, out: ^CxymlToken = null): bool {
+        if _lexer.expect(kind, out) { return true }
+        _failed = true
+        return false
+    }
+
+    - func fail(loc: &const CxymlLoc, msg: String): i32 {
+        if _diags != null {
+            _diags.error(loc, &&msg)
+        }
+        _failed = true
+        return NO_NODE
+    }
+
+    - func failView(loc: &const CxymlLoc, msg: strview): i32 =>
+        fail(loc, String(msg))
+
+    - func canContinue(): bool {
+        if _failed { return false }
+        if check(TokenKind.Error) {
+            _failed = true
+            return false
+        }
+        return !check(TokenKind.Eof)
+    }
+
+    - func atClosingTag(): bool =>
+        check(TokenKind.Open) && _lexer.peekRawChar() == '/'
+
+    - func atDirective(): bool {
+        switch (peek().kind) {
+            case TokenKind.CtrlFor, TokenKind.CtrlEndFor,
+                 TokenKind.CtrlIf, TokenKind.CtrlElseIf,
+                 TokenKind.CtrlElse, TokenKind.CtrlEndIf => return true
+            ... => return false
+        }
+        return false
+    }
+
+    - func shouldStop(sk: StopKind): bool {
+        switch (sk) {
+            case StopKind.EndFor => return check(TokenKind.CtrlEndFor)
+            case StopKind.IfBranch =>
+                return check(TokenKind.CtrlElseIf) ||
+                       check(TokenKind.CtrlElse) ||
+                       check(TokenKind.CtrlEndIf)
+            case StopKind.EndIf => return check(TokenKind.CtrlEndIf)
+        }
+        return false
+    }
+
+    // ---- Attributes
+
+    - func parseAttr(): i32 {
+        // Unnamed dynamic attribute: {{ expr }}
+        if check(TokenKind.InterpExpr) {
+            var exprTok = next()
+            var attr = CxymlAttr{
+                hasName: false,
+                interpExpr: String(exprTok.text(src())),
+                hasInterp: true,
+                valueLoc: CxymlLoc.clone(&exprTok.loc)
+            }
+            return <i32>_doc.addAttr(&&attr)
+        }
+
+        var nameTok = CxymlToken{}
+        if !expect(TokenKind.Ident, ptrof nameTok) {
+            return NO_NODE
+        }
+        var attrName = nameTok.text(src())
+        var attr = CxymlAttr{
+            name: String(attrName),
+            hasName: true,
+            nameLoc: CxymlLoc.clone(&nameTok.loc)
+        }
+
+        if !matchTok(TokenKind.Equals) {
+            // Boolean flag attribute
+            return <i32>_doc.addAttr(&&attr)
+        }
+
+        var valTok = peek()
+        if valTok.kind == TokenKind.String {
+            next()
+            attr.value = String(valTok.text(src()))
+            attr.hasValue = true
+            attr.valueLoc = CxymlLoc.clone(&valTok.loc)
+        } else if valTok.kind == TokenKind.InterpExpr {
+            next()
+            attr.interpExpr = String(valTok.text(src()))
+            attr.hasInterp = true
+            attr.valueLoc = CxymlLoc.clone(&valTok.loc)
+        } else {
+            var msg = String("cxyml: expected a quoted string or '{{ expr }}' as the value of '")
+            msg << attrName << "'"
+            return fail(&valTok.loc, &&msg)
+        }
+        return <i32>_doc.addAttr(&&attr)
+    }
+
+    - func parseAttrs(): Vector[u32] {
+        var out = Vector[u32]()
+        while !check(TokenKind.Close) && !check(TokenKind.Slash) && canContinue() {
+            var aIdx = parseAttr()
+            if aIdx == NO_NODE {
+                return &&out
+            }
+            out.push(<u32>aIdx)
+        }
+        return &&out
+    }
+
+    // ---- <@insert view={{ expr }} />
+
+    - func parseInsertDirective(openTok: &const CxymlToken): i32 {
+        var attrs = parseAttrs()
+        if _failed { return NO_NODE }
+
+        var hasView = false
+        var viewExpr = String("")
+        var viewExprLoc = CxymlLoc.clone(&openTok.loc)
+
+        var ai = 0.u64
+        while ai < attrs.size() {
+            var a = &_doc.attrs.[<i32>attrs.[<i32>ai]]
+            if a.hasName && a.name.view() == "view".s && a.hasInterp && !hasView {
+                hasView = true
+                viewExpr = String(a.interpExpr.view())
+                viewExprLoc = CxymlLoc.clone(&a.valueLoc)
+                ai += 1
+                continue
+            }
+            var errLoc = a.hasName ? CxymlLoc.clone(&a.nameLoc) : CxymlLoc.clone(&a.valueLoc)
+            return failView(&errLoc, "cxyml: <@insert> takes only one attribute, 'view={{ expr }}'".s)
+        }
+
+        if !hasView {
+            return failView(&openTok.loc, "cxyml: <@insert> requires a 'view={{ expr }}' attribute".s)
+        }
+
+        if matchTok(TokenKind.Slash) {
+            if !expect(TokenKind.Close) { return NO_NODE }
+        } else {
+            if !expect(TokenKind.Close) { return NO_NODE }
+            // Optional '</@insert>' — consume only if literally '/@insert'
+            if atClosingTag() {
+                var rem = _lexer.remaining()
+                if rem.size() >= 8 && rem.substr(0, 8) == "/@insert".s {
+                    next() // '<'
+                    next() // '/'
+                    if !expect(TokenKind.Ident) || !expect(TokenKind.Close) {
+                        return NO_NODE
+                    }
+                }
+            }
+        }
+
+        var node = CxymlNode{
+            kind: CxymlNodeKind.Insert,
+            loc: CxymlLoc.clone(&openTok.loc),
+            expr: &&viewExpr,
+            exprLoc: &&viewExprLoc
+        }
+        return <i32>_doc.addNode(&&node)
+    }
+
+    // ---- Elements
+
+    - func parseElement(): i32 {
+        var openTok = CxymlToken{}
+        if !expect(TokenKind.Open, ptrof openTok) { return NO_NODE }
+
+        if _lexer.peekRawChar() == '/' {
+            return failView(&openTok.loc, "cxyml: closing tag has no matching opening tag".s)
+        }
+
+        var tagTok = CxymlToken{}
+        if !expect(TokenKind.Ident, ptrof tagTok) { return NO_NODE }
+
+        var rawTag = tagTok.text(src())
+        if rawTag == "@insert".s {
+            return parseInsertDirective(&openTok)
+        }
+
+        var hasAction = false
+        var actionId = "".s
+        var tag = rawTag
+
+        // Check for @action:tag syntax
+        if !rawTag.empty() && rawTag.[0] == '@' {
+            var ci = 1.u64
+            while ci < rawTag.size() {
+                if rawTag.[ci] == ':' {
+                    if ci > 1 && ci + 1 < rawTag.size() {
+                        hasAction = true
+                        actionId = rawTag.substr(1, <i64>(ci - 1))
+                        tag = rawTag.substr(ci + 1)
+                    }
+                    break
+                }
+                ci += 1
+            }
+        }
+
+        var isComp = !tag.empty() && tag.[0] >= 'A' && tag.[0] <= 'Z'
+        var attrs = parseAttrs()
+        if _failed { return NO_NODE }
+
+        // Self-closing '/>'
+        if matchTok(TokenKind.Slash) {
+            if !expect(TokenKind.Close) { return NO_NODE }
+            var node = CxymlNode{
+                kind: CxymlNodeKind.Element,
+                loc: CxymlLoc.clone(&openTok.loc),
+                tag: String(tag),
+                actionId: String(actionId),
+                hasActionId: hasAction,
+                selfClosing: true,
+                isComponent: isComp,
+                attrs: &&attrs
+            }
+            return <i32>_doc.addNode(&&node)
+        }
+
+        if !expect(TokenKind.Close) { return NO_NODE }
+
+        var builtin = !isComp
+
+        // Void HTML element without '/>' (also accepts XHTML `<br></br>`)
+        if builtin && isVoidTag(tag) {
+            if atClosingTag() {
+                var rem = _lexer.remaining()
+                var rlen = rawTag.size()
+                if rem.size() > rlen + 1 &&
+                   rem.substr(1, <i64>rlen) == rawTag &&
+                   (rem.[rlen + 1] == '>' || isAsciiSpace(rem.[rlen + 1])) {
+                    next() // '<'
+                    next() // '/'
+                    if !expect(TokenKind.Ident) || !expect(TokenKind.Close) {
+                        return NO_NODE
+                    }
+                }
+            }
+            var node = CxymlNode{
+                kind: CxymlNodeKind.Element,
+                loc: CxymlLoc.clone(&openTok.loc),
+                tag: String(tag),
+                actionId: String(actionId),
+                hasActionId: hasAction,
+                selfClosing: true,
+                isComponent: false,
+                attrs: &&attrs
+            }
+            return <i32>_doc.addNode(&&node)
+        }
+
+        var children = Vector[u32]()
+
+        // <script> / <style>: verbatim raw text up to closing tag
+        if builtin && isRawTextTag(tag) {
+            var raw = _lexer.lexRawText(tag)
+            if raw.kind == TokenKind.Error {
+                _failed = true
+                return NO_NODE
+            }
+            if raw.len > 0 {
+                var tn = CxymlNode{
+                    kind: CxymlNodeKind.Text,
+                    loc: CxymlLoc.clone(&raw.loc),
+                    textValue: String(raw.text(src()))
+                }
+                children.push(_doc.addNode(&&tn))
+            }
+        }
+
+        var preformatted = builtin && isPreformattedTag(tag)
+        if preformatted { _preserveWs += 1 }
+
+        var closed = false
+        while canContinue() {
+            if atClosingTag() {
+                next() // '<'
+                next() // '/'
+                var closingTok = CxymlToken{}
+                if !expect(TokenKind.Ident, ptrof closingTok) { break }
+                var closingName = closingTok.text(src())
+                if closingName != rawTag && closingName != tag {
+                    fail(&closingTok.loc, f"cxyml: mismatched closing tag: expected '</{rawTag}>' but found '</{closingName}>'")
+                    break
+                }
+                if !expect(TokenKind.Close) { break }
+                closed = true
+                break
+            }
+            var childIdx = parseNode(!children.empty())
+            if childIdx != NO_NODE {
+                children.push(<u32>childIdx)
+            }
+        }
+
+        if preformatted { _preserveWs -= 1 }
+
+        if !closed {
+            if !_failed {
+                fail(&openTok.loc, f"cxyml: <{rawTag}> is not closed; expected '</{rawTag}>'")
+            }
+            return NO_NODE
+        }
+
+        var node = CxymlNode{
+            kind: CxymlNodeKind.Element,
+            loc: CxymlLoc.clone(&openTok.loc),
+            tag: String(tag),
+            actionId: String(actionId),
+            hasActionId: hasAction,
+            selfClosing: false,
+            isComponent: isComp,
+            attrs: &&attrs,
+            children: &&children
+        }
+        return <i32>_doc.addNode(&&node)
+    }
+
+    // ---- Text & Interpolation
+
+    - func parseTextNode(hasPrev: bool): i32 {
+        var tok = next()
+        var raw = tok.text(src())
+
+        if _preserveWs > 0 {
+            var node = CxymlNode{
+                kind: CxymlNodeKind.Text,
+                loc: CxymlLoc.clone(&tok.loc),
+                textValue: String(raw)
+            }
+            return <i32>_doc.addNode(&&node)
+        }
+
+        var nextIsOpen = check(TokenKind.Open) && !atClosingTag()
+        var nextIsInterp = check(TokenKind.InterpExpr)
+        var inlineSpace = endsWithInlineSpace(raw) && atDirective()
+        var trimTrailing = !nextIsInterp && !nextIsOpen && !inlineSpace
+        var trimLeading = !hasPrev
+
+        var normalised = normaliseText(raw, trimLeading, trimTrailing)
+        if normalised.empty() {
+            if nextIsInterp || (hasPrev && inlineSpace) {
+                normalised = String(" ")
+            } else {
+                return NO_NODE
+            }
+        }
+
+        var node = CxymlNode{
+            kind: CxymlNodeKind.Text,
+            loc: CxymlLoc.clone(&tok.loc),
+            textValue: &&normalised
+        }
+        return <i32>_doc.addNode(&&node)
+    }
+
+    - func parseInterpNode(): i32 {
+        var tok = next()
+        var node = CxymlNode{
+            kind: CxymlNodeKind.Interp,
+            loc: CxymlLoc.clone(&tok.loc),
+            expr: String(tok.text(src())),
+            exprLoc: CxymlLoc.clone(&tok.loc)
+        }
+        return <i32>_doc.addNode(&&node)
+    }
+
+    // ---- Control-flow bodies & directives
+
+    - func parseBody(stop: StopKind): Vector[u32] {
+        var out = Vector[u32]()
+        while !shouldStop(stop) && !atClosingTag() && canContinue() {
+            var childIdx = parseNode(!out.empty())
+            if childIdx != NO_NODE {
+                out.push(<u32>childIdx)
+            }
+        }
+        return &&out
+    }
+
+    - func expectDirectiveEnd(endKind: TokenKind, directive: strview, openLoc: &const CxymlLoc): bool {
+        if _failed { return false }
+        if matchTok(endKind) { return true }
+
+        var found = atClosingTag() ? "a closing tag".s : tokenName(peek().kind)
+        var endName = tokenName(endKind)
+        var msg = String("cxyml: ")
+        msg << directive << " is not closed: expected " << endName << " before " << found
+        fail(openLoc, &&msg)
+        return false
+    }
+
+    - func parseForDirective(): i32 {
+        var forTok = CxymlToken{}
+        if !expect(TokenKind.CtrlFor, ptrof forTok) { return NO_NODE }
+
+        var varTok = CxymlToken{}
+        if !expect(TokenKind.Ident, ptrof varTok) { return NO_NODE }
+
+        if !expect(TokenKind.In) { return NO_NODE }
+
+        var exprTok = CxymlToken{}
+        if !expect(TokenKind.InterpExpr, ptrof exprTok) { return NO_NODE }
+
+        var body = parseBody(StopKind.EndFor)
+        if !expectDirectiveEnd(TokenKind.CtrlEndFor, "'{{ for }}'".s, &forTok.loc) {
+            return NO_NODE
+        }
+
+        var node = CxymlNode{
+            kind: CxymlNodeKind.For,
+            loc: CxymlLoc.clone(&forTok.loc),
+            iterVar: String(varTok.text(src())),
+            expr: String(exprTok.text(src())),
+            exprLoc: CxymlLoc.clone(&exprTok.loc),
+            children: &&body
+        }
+        return <i32>_doc.addNode(&&node)
+    }
+
+    - func parseIfBranchDirective(hasOpenLoc: bool, openLoc: &const CxymlLoc): i32 {
+        var tok = next()
+        var effOpenLoc = hasOpenLoc ? CxymlLoc.clone(openLoc) : CxymlLoc.clone(&tok.loc)
+
+        var hasCond = false
+        var cond = String("")
+        var condLoc = CxymlLoc.clone(&tok.loc)
+
+        if tok.kind == TokenKind.CtrlIf || tok.kind == TokenKind.CtrlElseIf {
+            if tok.len == 0 {
+                return failView(&tok.loc, "cxyml: empty condition in '{{ if }}' / '{{ else if }}'".s)
+            }
+            hasCond = true
+            cond = String(tok.text(src()))
+        }
+
+        var stopKind = tok.kind == TokenKind.CtrlElse ? StopKind.EndIf : StopKind.IfBranch
+        var body = parseBody(stopKind)
+        if _failed { return NO_NODE }
+
+        var node = CxymlNode{
+            kind: CxymlNodeKind.If,
+            loc: CxymlLoc.clone(&tok.loc),
+            hasCondition: hasCond,
+            expr: &&cond,
+            exprLoc: &&condLoc,
+            children: &&body,
+            elseNode: NO_NODE
+        }
+        var nodeIdx = _doc.addNode(&&node)
+
+        if tok.kind != TokenKind.CtrlElse &&
+           (check(TokenKind.CtrlElseIf) || check(TokenKind.CtrlElse)) {
+            var elseIdx = parseIfBranchDirective(true, &effOpenLoc)
+            if elseIdx == NO_NODE { return NO_NODE }
+            _doc.nodes.[<i32>nodeIdx].elseNode = elseIdx
+        } else if !expectDirectiveEnd(TokenKind.CtrlEndIf, "'{{ if }}'".s, &effOpenLoc) {
+            return NO_NODE
+        }
+
+        return <i32>nodeIdx
+    }
+
+    // ---- Top-level node dispatch
+
+    - func parseNode(hasPrev: bool): i32 {
+        var p = peek()
+        switch (p.kind) {
+            case TokenKind.Open => return parseElement()
+            case TokenKind.Text => return parseTextNode(hasPrev)
+            case TokenKind.Doctype => {
+                var tok = next()
+                var node = CxymlNode{
+                    kind: CxymlNodeKind.Text,
+                    loc: CxymlLoc.clone(&tok.loc),
+                    textValue: String(tok.text(src()))
+                }
+                return <i32>_doc.addNode(&&node)
+            }
+            case TokenKind.InterpExpr => return parseInterpNode()
+            case TokenKind.Comment => {
+                next()
+                return NO_NODE
+            }
+            case TokenKind.CtrlFor => return parseForDirective()
+            case TokenKind.CtrlIf => {
+                var dummy = CxymlLoc{}
+                return parseIfBranchDirective(false, &dummy)
+            }
+            case TokenKind.CtrlElseIf, TokenKind.CtrlElse,
+                 TokenKind.CtrlEndIf, TokenKind.CtrlEndFor => {
+                next()
+                var tname = tokenName(p.kind)
+                var msg = String("cxyml: ")
+                msg << tname << " without a matching opening directive"
+                return fail(&p.loc, &&msg)
+            }
+            case TokenKind.Eof => return NO_NODE
+            case TokenKind.Error => {
+                _failed = true
+                return NO_NODE
+            }
+            ... => {
+                next()
+                var tname = tokenName(p.kind)
+                var msg = String("cxyml: unexpected ")
+                msg << tname << " in content"
+                return fail(&p.loc, &&msg)
+            }
+        }
+        return NO_NODE
+    }
+
+    func parse(): bool {
+        while canContinue() {
+            var nIdx = parseNode(!_doc.roots.empty())
+            if nIdx != NO_NODE {
+                _doc.roots.push(<u32>nIdx)
+            }
+        }
+        if _failed {
+            _doc.roots.clear()
+            return false
+        }
+        return true
+    }
+}
+
+pub func parseMarkup(src: strview, origin: &const CxymlLoc, diags: DiagList): CxymlDoc {
+    var doc = CxymlDoc()
+    var lexer = CxymlLexer(src, origin, diags)
+    var parser = CxymlParser(lexer, doc, diags)
+    parser.parse()
+    return doc
+}
+
+// ============================================================================
+// Unit tests
+// ============================================================================
+
+test "parser: empty, whitespace, void tags, components, action hooks, and insert" {
+    var origin = CxymlLoc{file: String("test.cxy"), row: 1, col: 1}
+    var diags = DiagList()
+
+    var emptyDoc = parseMarkup("   \n\t  ".s, &origin, diags)
+    ok!(emptyDoc.isEmpty() && !diags.hasErrors())
+
+    var d1 = parseMarkup("<br /><input type=\"text\"><MyWidget label=\"hi\" />".s, &origin, diags)
+    ok!(!diags.hasErrors() && d1.roots.size() == 3)
+    var n0 = &d1.nodes.[<i32>d1.roots.[0]]
+    ok!(n0.kind == CxymlNodeKind.Element && n0.tag.view() == "br".s && n0.selfClosing && !n0.isComponent)
+    var n1 = &d1.nodes.[<i32>d1.roots.[1]]
+    ok!(n1.tag.view() == "input".s && n1.selfClosing && n1.attrs.size() == 1)
+    var n2 = &d1.nodes.[<i32>d1.roots.[2]]
+    ok!(n2.tag.view() == "MyWidget".s && n2.isComponent && n2.attrs.size() == 1)
+
+    // Action hook & insert
+    var d2 = parseMarkup("<@track:button>Go</@track:button><div><@insert view={{ _child }}></div><p>after</p>".s, &origin, diags)
+    ok!(!diags.hasErrors() && d2.roots.size() == 3)
+    var btn = &d2.nodes.[<i32>d2.roots.[0]]
+    ok!(btn.hasActionId && btn.actionId.view() == "track".s && btn.tag.view() == "button".s)
+    var div = &d2.nodes.[<i32>d2.roots.[1]]
+    ok!(div.children.size() == 1)
+    var ins = &d2.nodes.[<i32>div.children.[0]]
+    ok!(ins.kind == CxymlNodeKind.Insert && ins.expr.view().trim() == "_child".s)
+}
+
+test "parser: whitespace folding, pre, script, if/else-if/else, and for" {
+    var origin = CxymlLoc{file: String("test.cxy"), row: 1, col: 1}
+    var diags = DiagList()
+
+    // Inline space before directive is preserved
+    var d1 = parseMarkup("<p>Spent {{ if _cost }}$5{{ /if }}</p>".s, &origin, diags)
+    ok!(!diags.hasErrors() && d1.roots.size() == 1)
+    var p = &d1.nodes.[<i32>d1.roots.[0]]
+    ok!(p.children.size() == 2)
+    ok!(d1.nodes.[<i32>p.children.[0]].textValue.view() == "Spent ".s)
+    ok!(d1.nodes.[<i32>p.children.[1]].kind == CxymlNodeKind.If)
+
+    // Pre keeps exact whitespace; script keeps raw text
+    var d2 = parseMarkup("<script>a<b && {{x}}</script><pre>  a\n  b</pre>".s, &origin, diags)
+    ok!(!diags.hasErrors() && d2.roots.size() == 2)
+    var sc = &d2.nodes.[<i32>d2.roots.[0]]
+    ok!(d2.nodes.[<i32>sc.children.[0]].textValue.view() == "a<b && {{x}}".s)
+    var pre = &d2.nodes.[<i32>d2.roots.[1]]
+    ok!(d2.nodes.[<i32>pre.children.[0]].textValue.view() == "  a\n  b".s)
+
+    // if / else if / else chain
+    var d3 = parseMarkup("{{ if a }}1{{ else if b }}2{{ else }}3{{ /if }}".s, &origin, diags)
+    ok!(!diags.hasErrors() && d3.roots.size() == 1)
+    var if0 = &d3.nodes.[<i32>d3.roots.[0]]
+    ok!(if0.hasCondition && if0.elseNode != NO_NODE)
+    var if1 = &d3.nodes.[<i32>if0.elseNode]
+    ok!(if1.hasCondition && if1.elseNode != NO_NODE)
+    var if2 = &d3.nodes.[<i32>if1.elseNode]
+    ok!(!if2.hasCondition && if2.elseNode == NO_NODE)
+
+    // for loop
+    var d4 = parseMarkup("{{ for u in _users }}<li>{{ u.0 }}</li>{{ /for }}".s, &origin, diags)
+    ok!(!diags.hasErrors() && d4.roots.size() == 1)
+    var fr = &d4.nodes.[<i32>d4.roots.[0]]
+    ok!(fr.kind == CxymlNodeKind.For && fr.iterVar.view() == "u".s && fr.expr.view().trim() == "_users".s)
+}
+
+test "parser: error cases" {
+    var origin = CxymlLoc{file: String("test.cxy"), row: 1, col: 1}
+
+    // Mismatched closing tag
+    var e1 = DiagList()
+    parseMarkup("<div></span>".s, &origin, e1)
+    ok!(e1.hasErrors())
+
+    // Unclosed tag
+    var e2 = DiagList()
+    parseMarkup("<div>hello".s, &origin, e2)
+    ok!(e2.hasErrors())
+
+    // Unclosed {{ if }} before closing tag
+    var e3 = DiagList()
+    parseMarkup("<div>{{ if x }}hi</div>".s, &origin, e3)
+    ok!(e3.hasErrors())
+
+    // Stray {{ /if }}
+    var e4 = DiagList()
+    parseMarkup("{{ /if }}".s, &origin, e4)
+    ok!(e4.hasErrors())
+
+    // <@insert> without view
+    var e5 = DiagList()
+    parseMarkup("<@insert />".s, &origin, e5)
+    ok!(e5.hasErrors())
+}

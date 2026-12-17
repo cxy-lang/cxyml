@@ -1,0 +1,242 @@
+module cxyml2_plugin
+
+// Native Cxy compiler plugin (`cxyml2`) targeting `cxy-cxy`'s v2 plugin ABI/SDK.
+//
+// Registered parse-phase action:
+//   cxyml::render("markup")
+//   cxyml::render("path/to/file.cxyml")
+//   cxyml::render(stream, "markup_or_file.cxyml")
+
+import { HashMap } from "stdlib/hash.cxy"
+import { readAll, Stat, stat as osStat } from "stdlib/os.cxy"
+import {
+    CXY_PLUGIN_API_VERSION,
+    CXY_PLUGIN_SYNTAX_HASH,
+    CxyPluginSpan,
+    CxyPluginHost,
+    CxyPluginActionCtx,
+    PluginHost,
+    PluginCtx
+} from "@cxy-core"
+import { CxymlLoc, DiagList, CxymlDoc } from "./types.cxy"
+import { parseMarkup } from "./parser.cxy"
+import { CxymlNames, generateDocument } from "./codegen.cxy"
+
+struct CachedFile {
+    mtime: i64 = -1
+    doc: CxymlDoc = null
+}
+
+var S_NAMES: CxymlNames = CxymlNames{}
+var FILE_CACHE: HashMap[String, CachedFile] = null
+
+// ============================================================================
+// File path & mtime cache helpers
+// ============================================================================
+
+// Returns true when `markup` names a `.cxyml` file rather than inline markup:
+// length > 6, ends with ".cxyml", and contains no '<', '{', '\n', or '\r'.
+func isFilePath(markup: strview): bool {
+    if markup.size() <= 6 || !markup.endswith(".cxyml".s) {
+        return false
+    }
+    var i = 0.u64
+    while i < markup.size() {
+        var c = markup.[i]
+        if c == '<' || c == '{' || c == '\n' || c == '\r' {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+func resolveRelativePath(callSiteFile: strview, relPath: strview): String {
+    if !relPath.empty() && relPath.[0] == '/' {
+        return String(relPath)
+    }
+    var lastSlash = -1.i64
+    var i = 0.u64
+    while i < callSiteFile.size() {
+        if callSiteFile.[i] == '/' {
+            lastSlash = <i64>i
+        }
+        i += 1
+    }
+    if lastSlash < 0 {
+        return String(relPath)
+    }
+    var out = String(callSiteFile.substr(0, lastSlash))
+    out << '/' << relPath
+    return &&out
+}
+
+func fileMtimeSec(path: strview): i64 {
+    if path.empty() { return -1 }
+    var owned = String(path)
+    var st = Stat{}
+    if osStat(owned.str(), ptrof st) != 0 {
+        return -1
+    }
+    #if (defined MACOS) {
+        return <i64>st.st_mtimespec.tv_sec
+    } else {
+        return <i64>st.st_mtim.tv_sec
+    }
+}
+
+func loadCachedFile(
+    ctx: &PluginCtx,
+    path: strview,
+    callSiteSpan: CxyPluginSpan,
+    diags: DiagList
+): CxymlDoc {
+    if FILE_CACHE == null {
+        FILE_CACHE = HashMap[String, CachedFile]()
+    }
+
+    var mtime = fileMtimeSec(path)
+    var key = String(path)
+    var hit = FILE_CACHE.get(key)
+    if hit && (*hit).mtime == mtime && mtime >= 0 {
+        return @copy (*hit).doc
+    }
+
+    var ownedPath = String(path)
+    var src = readAll(ownedPath.str()) catch {
+        var errMsg = f"cxyml: cannot open or read file '{path}'"
+        ctx.errorAt(callSiteSpan, errMsg.view())
+        return null
+    }
+
+    var origin = CxymlLoc{
+        file: String(path),
+        row: 1,
+        col: 1,
+        endRow: 1,
+        endCol: 1,
+        isExternal: true
+    }
+    var doc = parseMarkup(src.view(), &origin, diags)
+    if !diags.hasErrors() {
+        FILE_CACHE.insert(String(path), CachedFile{mtime: mtime, doc: @copy doc})
+    }
+    return doc
+}
+
+func reportDiags(ctx: &PluginCtx, anchorSpan: CxyPluginSpan, diags: DiagList): void {
+    var i = 0.u64
+    while i < diags.size() {
+        var d = &diags.entries.[<i32>i]
+        if d.loc.isExternal && !d.loc.file.empty() {
+            var msg = f"{d.loc.file.view()}:{d.loc.row}:{d.loc.col}: {d.message.view()}"
+            ctx.errorAt(anchorSpan, msg.view())
+        } else {
+            ctx.errorAt(anchorSpan, d.message.view())
+        }
+        i += 1
+    }
+}
+
+// ============================================================================
+// `render` action
+// ============================================================================
+
+func renderAction(rawCtx: ^const CxyPluginActionCtx, userData: ^void): bool {
+    var ctx = PluginCtx.of(rawCtx)
+    var argc = ctx.argCount()
+    if argc == 0 {
+        ctx.error("cxyml::render: expected (\"markup\") or (stream, \"markup\")".s)
+        return false
+    }
+    if argc > 2 {
+        var extra = ctx.arg(2)
+        var sp = extra ? (*extra).span() : ctx.callSiteSpan()
+        ctx.errorAt(sp, "cxyml::render: too many arguments — expected (\"markup\") or (stream, \"markup\")".s)
+        return false
+    }
+
+    var osRefText = "os".s
+    var markupArg = *ctx.arg(0)
+
+    if argc == 2 {
+        var streamArg = *ctx.arg(0)
+        if !streamArg.isIdent() && !streamArg.isPath() {
+            ctx.errorAt(
+                streamArg.span(),
+                "cxyml::render: stream argument must be a plain variable or path (e.g. 'ss' or 'pkg.out'). For expressions with side-effects, capture first: var s = expr; cxyml::render(s, \"...\")".s
+            )
+            return false
+        }
+        osRefText = streamArg.raw()
+        markupArg = *ctx.arg(1)
+    }
+
+    if !markupArg.isString() {
+        ctx.errorAt(
+            markupArg.span(),
+            "cxyml::render: markup argument must be a string literal or a .cxyml file path".s
+        )
+        return false
+    }
+
+    var markup = markupArg.strVal()
+    var diags = DiagList()
+    var doc: CxymlDoc = null
+
+    if isFilePath(markup) {
+        var resolved = resolveRelativePath(ctx.callSiteFile(), markup)
+        doc = loadCachedFile(&ctx, resolved.view(), ctx.callSiteSpan(), diags)
+        if doc == null {
+            return false
+        }
+    } else {
+        var origin = CxymlLoc{
+            file: String(ctx.callSiteFile()),
+            row: ctx.callSiteLine(),
+            col: ctx.callSiteCol(),
+            endRow: ctx.callSiteLine(),
+            endCol: ctx.callSiteCol(),
+            isExternal: false
+        }
+        doc = parseMarkup(markup, &origin, diags)
+    }
+
+    if diags.hasErrors() {
+        reportDiags(&ctx, markupArg.span(), diags)
+        return false
+    }
+
+    var b = ctx.newBuilder()
+    if !generateDocument(doc, osRefText, b, S_NAMES, diags) {
+        reportDiags(&ctx, markupArg.span(), diags)
+        return false
+    }
+
+    return ctx.emitStmtTree(&b)
+}
+
+// ============================================================================
+// Plugin ABI exports
+// ============================================================================
+
+@[used, linkage("External")]
+pub func cxy_plugin_api_version(): u32 => CXY_PLUGIN_API_VERSION
+
+@[used, linkage("External")]
+pub func cxy_plugin_syntax_hash(): u32 => CXY_PLUGIN_SYNTAX_HASH
+
+@[used, linkage("External")]
+pub func cxy_plugin_init(rawHost: ^const CxyPluginHost): bool {
+    var host = PluginHost.of(rawHost)
+    S_NAMES = CxymlNames{
+        os: host.intern("os".s),
+        xmlStream: host.intern("_xmlStream".s),
+        cxymlOutputStream: host.intern("cxymlOutputStream".s),
+        cxymlRenderAttribute: host.intern("cxymlRenderAttribute".s),
+        action: host.intern("action".s),
+        setParent: host.intern("setParent".s),
+        render: host.intern("render".s)
+    }
+    return host.registerParse("render".s, renderAction)
+}

@@ -1,0 +1,878 @@
+module cxyml2_codegen
+
+// Direct CST/AST code generator for the native `cxyml2` plugin.
+//
+// Walks a `CxymlDoc` and emits Cxy statements into an `@cxy-core` `AstBuilder`
+// wrapped in `SourceFile -> BlockStmt` (zero re-lexing/re-parsing of generated
+// markup writes). Embedded `{{ expr }}` snippets are parsed directly via
+// `parseExpressionText` and grafted into the `AstBuilder`.
+
+import { Vector } from "stdlib/vector.cxy"
+import {
+    Name, Interner, SyntaxKind, isTrivia, SyntaxTree, NO_ELEMENT,
+    AstBuilder, parseExpressionText
+} from "@cxy-core"
+import {
+    NO_NODE,
+    isAsciiSpace, isVoidTag, isEventHandlerAttr,
+    CxymlLoc, DiagList, CxymlNodeKind, CxymlAttr, CxymlNode, CxymlDoc
+} from "./types.cxy"
+import test { parseMarkup } from "./parser.cxy"
+
+// Pre-interned host compiler `Name`s (populated once in `cxy_plugin_init`).
+pub struct CxymlNames {
+    os: Name = 0
+    xmlStream: Name = 0
+    cxymlOutputStream: Name = 0
+    cxymlRenderAttribute: Name = 0
+    action: Name = 0
+    setParent: Name = 0
+    render: Name = 0
+}
+
+// ============================================================================
+// Attribute interpolation helpers
+// ============================================================================
+
+// True when a quoted attribute value contains `{{`.
+pub func valueHasInterp(value: strview): bool =>
+    !!value.find("{{".s)
+
+// Finds the index of the closing `}}` starting from `start` (just after `{{`),
+// tracking nested `{}` and skipping Cxy `"..."` / `'...'` literals with `\`
+// escapes. Returns -1 when unterminated.
+func findInterpClose(s: strview, start: u64): i64 {
+    var depth = 0.i32
+    var i = start
+    while i < s.size() {
+        var c = s.[i]
+        if c == '"' || c == '\'' {
+            var quote = c
+            i += 1
+            while i < s.size() && s.[i] != quote {
+                if s.[i] == '\\' && i + 1 < s.size() {
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            if i >= s.size() { return -1 }
+            i += 1
+            continue
+        }
+        if c == '{' {
+            depth += 1
+        } else if c == '}' {
+            if depth > 0 {
+                depth -= 1
+            } else if i + 1 < s.size() && s.[i + 1] == '}' {
+                return <i64>i
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Appends `s` to `out`, replacing every `"` with `&quot;`.
+func appendQuotedStatic(out: &String, s: strview): void {
+    var i = 0.u64
+    while i < s.size() {
+        var c = s.[i]
+        if c == '"' {
+            out << "&quot;"
+        } else {
+            out << c
+        }
+        i += 1
+    }
+}
+
+// ============================================================================
+// Dynamic content check (controls whether `_xmlStream` is declared)
+// ============================================================================
+
+pub func hasDynamicContent(doc: &const CxymlDoc): bool {
+    var i = 0.u64
+    while i < doc.nodes.size() {
+        var n = &doc.nodes.[<i32>i]
+        if n.kind == CxymlNodeKind.Interp {
+            return true
+        }
+        if n.kind == CxymlNodeKind.Element && !n.isComponent {
+            var ai = 0.u64
+            while ai < n.attrs.size() {
+                var a = &doc.attrs.[<i32>n.attrs.[<i32>ai]]
+                if a.hasInterp || (a.hasValue && valueHasInterp(a.value.view())) {
+                    return true
+                }
+                ai += 1
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+// ============================================================================
+// Parsed expression helper (preserves exact diagnostics & skips leading trivia)
+// ============================================================================
+
+struct ParsedExpr {
+    ok: bool = false
+    tree: SyntaxTree = null
+    rootIdx: u32 = NO_ELEMENT
+}
+
+func parseCxyExpr(exprText: strview, loc: &const CxymlLoc, diags: DiagList): ParsedExpr {
+    var trimmed = exprText.trim()
+    if trimmed.empty() {
+        if diags != null {
+            diags.errorView(loc, "cxyml: empty interpolation expression".s)
+        }
+        return ParsedExpr{ok: false}
+    }
+    var t = parseExpressionText(String(trimmed))
+    var tDiags = t.diagnostics()
+    if tDiags.hasErrors() {
+        var msg = String("cxyml: invalid expression: ")
+        var di = 0.u64
+        var added = 0.u64
+        while di < tDiags.size() {
+            if added > 0 { msg << "; " }
+            msg << tDiags.[<i32>di].message.view()
+            added += 1
+            di += 1
+        }
+        if diags != null {
+            diags.error(loc, &&msg)
+        }
+        return ParsedExpr{ok: false}
+    }
+    var ch = t.firstChild(0)
+    while ch != NO_ELEMENT && isTrivia(t.kind(ch)) {
+        ch = t.nextSibling(ch)
+    }
+    if ch == NO_ELEMENT {
+        if diags != null {
+            diags.errorView(loc, "cxyml: empty interpolation expression".s)
+        }
+        return ParsedExpr{ok: false}
+    }
+    return ParsedExpr{ok: true, tree: t, rootIdx: ch}
+}
+
+// ============================================================================
+// Code generator
+// ============================================================================
+
+class CodegenCtx {
+    - _doc: CxymlDoc;
+    - _b: AstBuilder;
+    - _names: CxymlNames;
+    - _diags: DiagList;
+    - _isDefaultOs: bool = true;
+    - _osTree: SyntaxTree = null;
+    - _osRootIdx: u32 = NO_ELEMENT;
+    - _varCounter: u32 = 0;
+    - _staticBuf = String("");
+
+    func `init`(
+        doc: CxymlDoc,
+        b: AstBuilder,
+        names: CxymlNames,
+        diags: DiagList,
+        osRefText: strview
+    ) {
+        _doc = doc
+        _b = b
+        _names = names
+        _diags = diags
+        if osRefText.empty() || osRefText == "os".s {
+            _isDefaultOs = true
+        } else {
+            _isDefaultOs = false
+            var pe = parseCxyExpr(osRefText, &CxymlLoc{}, diags)
+            if pe.ok {
+                _osTree = pe.tree
+                _osRootIdx = pe.rootIdx
+            }
+        }
+    }
+
+    - func nextVarName(): String {
+        var n = _varCounter
+        _varCounter += 1
+        return f"_cxyml{n}"
+    }
+
+    - func emitOsRef(): void {
+        if _isDefaultOs {
+            _b.pathIdent("os".s, _names.os)
+        } else if _osTree != null && _osRootIdx != NO_ELEMENT {
+            _b.graftSubtree(_osTree, _osRootIdx)
+        } else {
+            _b.pathIdent("os".s, _names.os)
+        }
+    }
+
+    - func emitXmlStreamRef(): void {
+        _b.pathIdent("_xmlStream".s, _names.xmlStream)
+    }
+
+    - func emitTagPath(tag: strview): void {
+        // Support plain component names (`Badge`) and dotted paths (`Ui.Badge`)
+        if !tag.find(".".s) {
+            _b.pathIdent(tag)
+            return
+        }
+        _b.startNode(SyntaxKind.PathExpr)
+        var start = 0.u64
+        var i = 0.u64
+        var segIdx = 0.u64
+        while i <= tag.size() {
+            if i == tag.size() || tag.[i] == '.' {
+                if segIdx > 0 { _b.punct(SyntaxKind.Dot, ".".s) }
+                _b.startNode(SyntaxKind.PathSegment)
+                _b.ident(tag.substr(start, <i64>(i - start)))
+                _b.finishNode()
+                segIdx += 1
+                start = i + 1
+            }
+            i += 1
+        }
+        _b.finishNode()
+    }
+
+    - func appendStatic(s: strview): void {
+        if !s.empty() {
+            _staticBuf << s
+        }
+    }
+
+    - func flushStatic(): void {
+        if _staticBuf.empty() { return }
+        _b.startExprStmt()
+        _b.startBinaryExpr()
+        emitOsRef()
+        _b.binaryOp(SyntaxKind.Shl, "<<".s)
+        _b.stringLit(_staticBuf.view())
+        _b.finishBinaryExpr()
+        _b.finishExprStmt()
+        _staticBuf.clear()
+    }
+
+    - func emitEscapedWrite(pe: &const ParsedExpr): void {
+        _b.startExprStmt()
+        _b.startBinaryExpr()
+        emitXmlStreamRef()
+        _b.binaryOp(SyntaxKind.Shl, "<<".s)
+        _b.graftSubtree(pe.tree, pe.rootIdx)
+        _b.finishBinaryExpr()
+        _b.finishExprStmt()
+    }
+
+    - func emitActionCall(actionId: strview, tag: strview): void {
+        flushStatic()
+        _b.startExprStmt()
+        _b.startCall()
+        _b.pathThisMember("action".s, _names.action)
+        _b.startArgList()
+        _b.stringLit(actionId)
+        _b.comma()
+        _b.stringLit(tag)
+        _b.finishArgList()
+        _b.finishNode() // CallExpr
+        _b.finishExprStmt()
+    }
+
+    - func generateQuotedValue(attr: &const CxymlAttr): bool {
+        var val = attr.value.view()
+        var pos = 0.u64
+        while pos <= val.size() {
+            var rest = val.substr(pos)
+            var openOpt = rest.find("{{".s)
+            var runLen = openOpt ? *openOpt : rest.size()
+            if runLen > 0 {
+                appendQuotedStatic(&_staticBuf, rest.substr(0, <i64>runLen))
+            }
+            if !openOpt { return true }
+
+            var openIdx = pos + *openOpt
+            var closeIdx = findInterpClose(val, openIdx + 2)
+            if closeIdx < 0 {
+                if _diags != null {
+                    var msg = String("cxyml: unterminated '{{ ... }}' in the value of '")
+                    msg << attr.name.view() << "'"
+                    _diags.error(&attr.valueLoc, &&msg)
+                }
+                return false
+            }
+
+            var rawExpr = val.substr(openIdx + 2, closeIdx - <i64>(openIdx + 2))
+            var trimmed = rawExpr.trim()
+            if !trimmed.empty() &&
+               (trimmed.[0] == '/' ||
+                trimmed.startswith("if ".s) ||
+                trimmed.startswith("for ".s) ||
+                trimmed.startswith("else".s)) {
+                if _diags != null {
+                    var msg = String("cxyml: control directives cannot be used inside the quoted value of '")
+                    msg << attr.name.view() << "'; compute the value in an expression instead"
+                    _diags.error(&attr.valueLoc, &&msg)
+                }
+                return false
+            }
+
+            var pe = parseCxyExpr(rawExpr, &attr.valueLoc, _diags)
+            if !pe.ok { return false }
+
+            flushStatic()
+            emitEscapedWrite(&pe)
+            pos = <u64>closeIdx + 2
+        }
+        return true
+    }
+
+    - func generateOpenTag(nodeIdx: u32): bool {
+        var tag = String(_doc.nodes.[<i32>nodeIdx].tag.view())
+        _staticBuf << "<" << tag.view()
+
+        var attrCount = _doc.nodes.[<i32>nodeIdx].attrs.size()
+        var ai = 0.u64
+        while ai < attrCount {
+            var attrIdx = _doc.nodes.[<i32>nodeIdx].attrs.[<i32>ai]
+            var attr = &_doc.attrs.[<i32>attrIdx]
+
+            if !attr.hasName {
+                // Unnamed dynamic attribute: {{ expr }}
+                var pe = parseCxyExpr(attr.interpExpr.view(), &attr.valueLoc, _diags)
+                if !pe.ok { return false }
+
+                flushStatic()
+                _b.startExprStmt()
+                _b.startMacroCall("cxymlRenderAttribute".s, _names.cxymlRenderAttribute)
+                emitOsRef()
+                _b.comma()
+                emitXmlStreamRef()
+                _b.comma()
+                _b.graftSubtree(pe.tree, pe.rootIdx)
+                _b.finishMacroCall()
+                _b.finishExprStmt()
+                ai += 1
+                continue
+            }
+
+            var isDyn = attr.hasInterp || (attr.hasValue && valueHasInterp(attr.value.view()))
+            if isDyn && isEventHandlerAttr(attr.name.view()) {
+                if _diags != null {
+                    var aname = attr.name.view()
+                    _diags.error(
+                        &attr.nameLoc,
+                        f"cxyml: '{aname}' cannot take a dynamic value: the browser decodes the escaping before it runs the handler; pass the data in a data-* attribute instead"
+                    )
+                }
+                return false
+            }
+
+            if attr.hasInterp {
+                _staticBuf << " " << attr.name.view() << "=\""
+                flushStatic()
+                var pe = parseCxyExpr(attr.interpExpr.view(), &attr.valueLoc, _diags)
+                if !pe.ok { return false }
+                emitEscapedWrite(&pe)
+                _staticBuf << "\""
+            } else if attr.hasValue {
+                _staticBuf << " " << attr.name.view() << "=\""
+                if !generateQuotedValue(attr) { return false }
+                _staticBuf << "\""
+            } else {
+                // Boolean flag attribute
+                _staticBuf << " " << attr.name.view()
+            }
+
+            ai += 1
+        }
+        return true
+    }
+
+    - func generateBuiltin(nodeIdx: u32): bool {
+        var hasAction = _doc.nodes.[<i32>nodeIdx].hasActionId
+        if hasAction {
+            var actId = String(_doc.nodes.[<i32>nodeIdx].actionId.view())
+            var tagCopy = String(_doc.nodes.[<i32>nodeIdx].tag.view())
+            emitActionCall(actId.view(), tagCopy.view())
+        }
+
+        if !generateOpenTag(nodeIdx) { return false }
+
+        var tag = String(_doc.nodes.[<i32>nodeIdx].tag.view())
+        if isVoidTag(tag.view()) {
+            appendStatic(" />".s)
+            return true
+        }
+
+        appendStatic(">".s)
+
+        var childCount = _doc.nodes.[<i32>nodeIdx].children.size()
+        var ci = 0.u64
+        while ci < childCount {
+            var cIdx = _doc.nodes.[<i32>nodeIdx].children.[<i32>ci]
+            if !generateNode(cIdx) { return false }
+            ci += 1
+        }
+
+        _staticBuf << "</" << tag.view() << ">"
+        return true
+    }
+
+    - func generateComponent(nodeIdx: u32): bool {
+        var tag = String(_doc.nodes.[<i32>nodeIdx].tag.view())
+        if _doc.nodes.[<i32>nodeIdx].hasActionId {
+            var actId = String(_doc.nodes.[<i32>nodeIdx].actionId.view())
+            emitActionCall(actId.view(), tag.view())
+        }
+
+        if !_doc.nodes.[<i32>nodeIdx].children.empty() {
+            var firstChild = _doc.nodes.[<i32>nodeIdx].children.[0]
+            if _diags != null {
+                var msg = String("cxyml: <")
+                msg << tag.view()
+                msg << "> is a component and its children would not be rendered; pass them as a prop and write them with <@insert view={{ ... }} />"
+                _diags.error(&_doc.nodes.[<i32>firstChild].loc, &&msg)
+            }
+            return false
+        }
+
+        // Validate and pre-parse all positional constructor arguments first
+        var parsedArgs = Vector[ParsedExpr]()
+        var isExprArg = Vector[bool]()
+        var strArgs = Vector[String]()
+
+        var attrCount = _doc.nodes.[<i32>nodeIdx].attrs.size()
+        var ai = 0.u64
+        while ai < attrCount {
+            var attrIdx = _doc.nodes.[<i32>nodeIdx].attrs.[<i32>ai]
+            var attr = &_doc.attrs.[<i32>attrIdx]
+
+            if !attr.hasName {
+                if _diags != null {
+                    var msg = String("cxyml: <")
+                    msg << tag.view() << "> is a component; an unnamed '{{ expr }}' attribute cannot be passed to it"
+                    _diags.error(&attr.valueLoc, &&msg)
+                }
+                return false
+            }
+            if !attr.hasInterp && !attr.hasValue {
+                if _diags != null {
+                    var msg = String("cxyml: <")
+                    msg << tag.view() << "> is a component; flag attribute '" << attr.name.view()
+                    msg << "' has no value to pass (write " << attr.name.view() << "={{ true }})"
+                    _diags.error(&attr.nameLoc, &&msg)
+                }
+                return false
+            }
+            if attr.hasValue && valueHasInterp(attr.value.view()) {
+                if _diags != null {
+                    var msg = String("cxyml: <")
+                    msg << tag.view() << "> is a component; '{{ }}' inside the quoted value of '"
+                    msg << attr.name.view() << "' is not expanded for components (write "
+                    msg << attr.name.view() << "={{ expr }})"
+                    _diags.error(&attr.valueLoc, &&msg)
+                }
+                return false
+            }
+
+            if attr.hasInterp {
+                var pe = parseCxyExpr(attr.interpExpr.view(), &attr.valueLoc, _diags)
+                if !pe.ok { return false }
+                parsedArgs.push(&&pe)
+                isExprArg.push(true)
+                strArgs.push(String(""))
+            } else {
+                parsedArgs.push(ParsedExpr{})
+                isExprArg.push(false)
+                strArgs.push(String(attr.value.view()))
+            }
+            ai += 1
+        }
+
+        flushStatic()
+
+        var varName = nextVarName()
+        var varNameId = _b.internName(varName.view())
+
+        _b.startBlockStmt()
+
+        // var _cxymlN = TagName(args...)
+        _b.startVarDecl(varName.view(), false, varNameId)
+        _b.startCall()
+        emitTagPath(tag.view())
+        _b.startArgList()
+        var pi = 0.u64
+        while pi < isExprArg.size() {
+            if pi > 0 { _b.comma() }
+            if isExprArg.[<i32>pi] {
+                _b.graftSubtree(parsedArgs.[<i32>pi].tree, parsedArgs.[<i32>pi].rootIdx)
+            } else {
+                _b.stringLit(strArgs.[<i32>pi].view())
+            }
+            pi += 1
+        }
+        _b.finishArgList()
+        _b.finishNode() // CallExpr
+        _b.finishVarDecl()
+
+        // _cxymlN.setParent(this)
+        _b.startExprStmt()
+        _b.startCall()
+        _b.path2(varName.view(), "setParent".s, varNameId, _names.setParent)
+        _b.startArgList()
+        _b.pathThis()
+        _b.finishArgList()
+        _b.finishNode()
+        _b.finishExprStmt()
+
+        // _cxymlN.render(osRef)
+        _b.startExprStmt()
+        _b.startCall()
+        _b.path2(varName.view(), "render".s, varNameId, _names.render)
+        _b.startArgList()
+        emitOsRef()
+        _b.finishArgList()
+        _b.finishNode()
+        _b.finishExprStmt()
+
+        _b.finishBlockStmt()
+        return true
+    }
+
+    - func generateInsert(nodeIdx: u32): bool {
+        var pe = parseCxyExpr(
+            _doc.nodes.[<i32>nodeIdx].expr.view(),
+            &_doc.nodes.[<i32>nodeIdx].exprLoc,
+            _diags
+        )
+        if !pe.ok { return false }
+
+        flushStatic()
+
+        var varName = nextVarName()
+        var varNameId = _b.internName(varName.view())
+
+        _b.startBlockStmt()
+
+        // var _cxymlN = viewExpr
+        _b.startVarDecl(varName.view(), false, varNameId)
+        _b.graftSubtree(pe.tree, pe.rootIdx)
+        _b.finishVarDecl()
+
+        // _cxymlN.setParent(this)
+        _b.startExprStmt()
+        _b.startCall()
+        _b.path2(varName.view(), "setParent".s, varNameId, _names.setParent)
+        _b.startArgList()
+        _b.pathThis()
+        _b.finishArgList()
+        _b.finishNode()
+        _b.finishExprStmt()
+
+        // _cxymlN.render(osRef)
+        _b.startExprStmt()
+        _b.startCall()
+        _b.path2(varName.view(), "render".s, varNameId, _names.render)
+        _b.startArgList()
+        emitOsRef()
+        _b.finishArgList()
+        _b.finishNode()
+        _b.finishExprStmt()
+
+        _b.finishBlockStmt()
+        return true
+    }
+
+    - func emitIfChain(nodeIdx: u32): bool {
+        var hasCond = _doc.nodes.[<i32>nodeIdx].hasCondition
+        if !hasCond {
+            // Bare else branch -> BlockStmt
+            _b.startBlockStmt()
+            var cnt = _doc.nodes.[<i32>nodeIdx].children.size()
+            var i = 0.u64
+            while i < cnt {
+                var cIdx = _doc.nodes.[<i32>nodeIdx].children.[<i32>i]
+                if !generateNode(cIdx) { return false }
+                i += 1
+            }
+            flushStatic()
+            _b.finishBlockStmt()
+            return true
+        }
+
+        var condPe = parseCxyExpr(
+            _doc.nodes.[<i32>nodeIdx].expr.view(),
+            &_doc.nodes.[<i32>nodeIdx].exprLoc,
+            _diags
+        )
+        if !condPe.ok { return false }
+
+        _b.startIfStmt()
+        _b.punct(SyntaxKind.LParen, "(".s)
+        _b.graftSubtree(condPe.tree, condPe.rootIdx)
+        _b.punct(SyntaxKind.RParen, ")".s)
+        _b.ws()
+
+        _b.startBlockStmt()
+        var cnt = _doc.nodes.[<i32>nodeIdx].children.size()
+        var i = 0.u64
+        while i < cnt {
+            var cIdx = _doc.nodes.[<i32>nodeIdx].children.[<i32>i]
+            if !generateNode(cIdx) { return false }
+            i += 1
+        }
+        flushStatic()
+        _b.finishBlockStmt()
+
+        var elseIdx = _doc.nodes.[<i32>nodeIdx].elseNode
+        if elseIdx != NO_NODE {
+            if _doc.nodes.[elseIdx].hasCondition {
+                _b.startElseIfBranch()
+            } else {
+                _b.startElseBranch()
+            }
+            if !emitIfChain(<u32>elseIdx) { return false }
+        }
+
+        _b.finishIfStmt()
+        return true
+    }
+
+    - func generateIf(nodeIdx: u32): bool {
+        flushStatic()
+        return emitIfChain(nodeIdx)
+    }
+
+    - func generateFor(nodeIdx: u32): bool {
+        var rangePe = parseCxyExpr(
+            _doc.nodes.[<i32>nodeIdx].expr.view(),
+            &_doc.nodes.[<i32>nodeIdx].exprLoc,
+            _diags
+        )
+        if !rangePe.ok { return false }
+
+        // Flush outer static BEFORE entering loop body!
+        flushStatic()
+
+        var iterVar = String(_doc.nodes.[<i32>nodeIdx].iterVar.view())
+        _b.startForStmt(iterVar.view(), false)
+        _b.graftSubtree(rangePe.tree, rangePe.rootIdx)
+        _b.finishForHeader()
+
+        _b.startBlockStmt()
+        var cnt = _doc.nodes.[<i32>nodeIdx].children.size()
+        var i = 0.u64
+        while i < cnt {
+            var cIdx = _doc.nodes.[<i32>nodeIdx].children.[<i32>i]
+            if !generateNode(cIdx) { return false }
+            i += 1
+        }
+        flushStatic()
+        _b.finishBlockStmt()
+        _b.finishForStmt()
+        return true
+    }
+
+    - func generateNode(nodeIdx: u32): bool {
+        var kind = _doc.nodes.[<i32>nodeIdx].kind
+        switch (kind) {
+            case CxymlNodeKind.Text => {
+                appendStatic(_doc.nodes.[<i32>nodeIdx].textValue.view())
+                return true
+            }
+            case CxymlNodeKind.Interp => {
+                var pe = parseCxyExpr(
+                    _doc.nodes.[<i32>nodeIdx].expr.view(),
+                    &_doc.nodes.[<i32>nodeIdx].exprLoc,
+                    _diags
+                )
+                if !pe.ok { return false }
+                flushStatic()
+                emitEscapedWrite(&pe)
+                return true
+            }
+            case CxymlNodeKind.Element => {
+                if _doc.nodes.[<i32>nodeIdx].isComponent {
+                    return generateComponent(nodeIdx)
+                }
+                return generateBuiltin(nodeIdx)
+            }
+            case CxymlNodeKind.For => return generateFor(nodeIdx)
+            case CxymlNodeKind.If => return generateIf(nodeIdx)
+            case CxymlNodeKind.Insert => return generateInsert(nodeIdx)
+        }
+        return false
+    }
+
+    func generate(): bool {
+        _b.startSourceFile()
+        _b.startBlockStmt()
+
+        if !_doc.isEmpty() {
+            if hasDynamicContent(_doc) {
+                _b.startVarDecl("_xmlStream".s, false, _names.xmlStream)
+                _b.startMacroCall("cxymlOutputStream".s, _names.cxymlOutputStream)
+                emitOsRef()
+                _b.finishMacroCall()
+                _b.finishVarDecl()
+            }
+
+            var i = 0.u64
+            while i < _doc.roots.size() {
+                if !generateNode(_doc.roots.[<i32>i]) {
+                    return false
+                }
+                i += 1
+            }
+            flushStatic()
+        }
+
+        _b.finishBlockStmt()
+        _b.finishNode() // SourceFile
+        return true
+    }
+}
+
+pub func generateDocument(
+    doc: CxymlDoc,
+    osRefText: strview,
+    b: AstBuilder,
+    names: CxymlNames,
+    diags: DiagList
+): bool {
+    var cg = CodegenCtx(doc, b, names, diags, osRefText)
+    if diags != null && diags.hasErrors() {
+        return false
+    }
+    return cg.generate()
+}
+
+// ============================================================================
+// Unit tests
+// ============================================================================
+
+test "codegen: static folding, dynamic interpolation, and custom stream" {
+    var origin = CxymlLoc{file: String("test.cxy"), row: 1, col: 1}
+    var interner = Interner()
+
+    // Pure static folds into a single `os << "..."` without `_xmlStream`
+    var d1 = DiagList()
+    var doc1 = parseMarkup("<div class=\"card\"><br><span>Hi</span><i /></div>".s, &origin, d1)
+    var b1 = AstBuilder(interner)
+    ok!(generateDocument(doc1, "os".s, b1, CxymlNames{}, d1))
+    ok!(!d1.hasErrors())
+    var t1 = b1.text()
+    ok!(!t1.contains("_xmlStream".s))
+    ok!(t1.contains("os << \"<div class=\\\"card\\\"><br /><span>Hi</span><i></i></div>\"".s))
+
+    // Dynamic interpolation declares `_xmlStream` and uses `ss` when custom stream passed
+    var d2 = DiagList()
+    var doc2 = parseMarkup("<p>Hi {{ _name }}</p>".s, &origin, d2)
+    var b2 = AstBuilder(interner)
+    ok!(generateDocument(doc2, "pkg.out".s, b2, CxymlNames{}, d2))
+    ok!(!d2.hasErrors())
+    var t2 = b2.text()
+    ok!(t2.contains("var _xmlStream = cxymlOutputStream!(pkg.out)".s))
+    ok!(t2.contains("pkg.out << \"<p>Hi \"".s))
+    ok!(t2.contains("_xmlStream << _name".s))
+    ok!(t2.contains("pkg.out << \"</p>\"".s))
+
+    // Empty markup emits valid empty BlockStmt
+    var d3 = DiagList()
+    var doc3 = parseMarkup("<!-- nothing -->".s, &origin, d3)
+    var b3 = AstBuilder(interner)
+    ok!(generateDocument(doc3, "os".s, b3, CxymlNames{}, d3))
+    var tree3 = b3.toTree()
+    var blk = tree3.firstChild(0)
+    ok!(blk != NO_ELEMENT && tree3.kind(blk) == SyntaxKind.BlockStmt)
+}
+
+test "codegen: components, insert, action hooks, if/for, and unnamed attrs" {
+    var origin = CxymlLoc{file: String("test.cxy"), row: 1, col: 1}
+    var interner = Interner()
+    var diags = DiagList()
+
+    var markup = """
+        <@rec:div {{ _extra }} class="a {{ _b }}" title='say "hi"'>
+            <Badge label={{ _lbl }} variant="ok" />
+            <@insert view={{ _child }} />
+            {{ if _a }}
+                {{ for x in _xs }}<span>{{ x.0 }}</span>{{ /for }}
+            {{ else if _b }}
+                <em>b</em>
+            {{ else }}
+                <i>c</i>
+            {{ /if }}
+        </@rec:div>
+    """
+    var doc = parseMarkup(strview(markup), &origin, diags)
+    ok!(!diags.hasErrors())
+    var b = AstBuilder(interner)
+    ok!(generateDocument(doc, "os".s, b, CxymlNames{}, diags))
+    ok!(!diags.hasErrors())
+    var txt = b.text()
+    ok!(txt.contains("this.action(\"rec\", \"div\")".s))
+    ok!(txt.contains("cxymlRenderAttribute!(os, _xmlStream, _extra)".s))
+    ok!(txt.contains("title=\\\"say &quot;hi&quot;\\\"".s))
+    ok!(txt.contains("var _cxyml0 = Badge(_lbl, \"ok\")".s))
+    ok!(txt.contains("_cxyml0.setParent(this)".s))
+    ok!(txt.contains("_cxyml0.render(os)".s))
+    ok!(txt.contains("var _cxyml1 = _child".s))
+    ok!(txt.contains("for (var x in _xs)".s))
+    ok!(txt.contains("else if (_b)".s))
+}
+
+test "codegen: diagnostics for event handlers, component errors, and invalid expressions" {
+    var origin = CxymlLoc{file: String("test.cxy"), row: 1, col: 1}
+    var interner = Interner()
+
+    // Dynamic onclick rejected
+    var d1 = DiagList()
+    var doc1 = parseMarkup("<button onclick={{ _fn }}>x</button>".s, &origin, d1)
+    ok!(!generateDocument(doc1, "os".s, AstBuilder(interner), CxymlNames{}, d1))
+    ok!(d1.hasErrors())
+
+    // Dynamic quoted onClick rejected
+    var d2 = DiagList()
+    var doc2 = parseMarkup("<button onClick=\"run({{ _id }})\">x</button>".s, &origin, d2)
+    ok!(!generateDocument(doc2, "os".s, AstBuilder(interner), CxymlNames{}, d2))
+    ok!(d2.hasErrors())
+
+    // Directive inside quoted attribute value rejected
+    var d3 = DiagList()
+    var doc3 = parseMarkup("<div class=\"{{ if x }}a{{ /if }}\"></div>".s, &origin, d3)
+    ok!(!generateDocument(doc3, "os".s, AstBuilder(interner), CxymlNames{}, d3))
+    ok!(d3.hasErrors())
+
+    // Component with children rejected
+    var d4 = DiagList()
+    var doc4 = parseMarkup("<Card><p>hi</p></Card>".s, &origin, d4)
+    ok!(!generateDocument(doc4, "os".s, AstBuilder(interner), CxymlNames{}, d4))
+    ok!(d4.hasErrors())
+
+    // Component with flag attr rejected
+    var d5 = DiagList()
+    var doc5 = parseMarkup("<Card active />".s, &origin, d5)
+    ok!(!generateDocument(doc5, "os".s, AstBuilder(interner), CxymlNames{}, d5))
+    ok!(d5.hasErrors())
+
+    // Component with unnamed attr rejected
+    var d6 = DiagList()
+    var doc6 = parseMarkup("<Card {{ _x }} />".s, &origin, d6)
+    ok!(!generateDocument(doc6, "os".s, AstBuilder(interner), CxymlNames{}, d6))
+    ok!(d6.hasErrors())
+
+    // Invalid Cxy expression inside {{ }} rejected
+    var d7 = DiagList()
+    var doc7 = parseMarkup("<p>{{ 1 + }}</p>".s, &origin, d7)
+    ok!(!generateDocument(doc7, "os".s, AstBuilder(interner), CxymlNames{}, d7))
+    ok!(d7.hasErrors())
+}

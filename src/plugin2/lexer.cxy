@@ -1,0 +1,664 @@
+module cxyml2_lexer
+
+// Markup lexer for the native `cxyml2` plugin.
+//
+// Tokenizes XML-like cxyml markup while capturing `{{ ... }}` expressions as
+// raw slices (respecting nested braces and Cxy string/char literals) for
+// `@cxy-core`'s `parseExpressionText` during codegen.
+
+import {
+    isAsciiSpace, isAsciiCaseEqual, isIdentStart, isIdentContinue,
+    CxymlLoc, DiagList, LexMode, TokenKind, CxymlToken, tokenName
+} from "./types.cxy"
+
+pub class CxymlLexer {
+    - _src: strview = "".s;
+    - _pos: u64 = 0;
+    - _origin: CxymlLoc = CxymlLoc{};
+    - _row: u32 = 1;
+    - _col: u32 = 1;
+    mode: LexMode = LexMode.Content;
+    - _ahead: CxymlToken = CxymlToken{};
+    - _hasPeek: bool = false;
+    - _diags: DiagList = null;
+
+    func `init`(src: strview, origin: &const CxymlLoc, diags: DiagList) {
+        _src = src
+        _pos = 0
+        _origin = CxymlLoc.clone(origin)
+        _row = origin.row
+        _col = origin.col
+        mode = LexMode.Content
+        _hasPeek = false
+        _diags = diags
+    }
+
+    @inline const func source(): strview => _src
+    @inline const func atEnd(): bool => _pos >= _src.size()
+
+    // Peek at the raw next byte in the source buffer (used after peeking `<`
+    // to distinguish `<tag` from `</tag` and for lookahead checks).
+    @inline const func peekRawChar(): char => atEnd() ? '\0' : _src.[_pos]
+
+    // Remaining unconsumed source slice starting at the raw cursor.
+    @inline const func remaining(): strview =>
+        atEnd() ? "".s : _src.substr(_pos)
+
+    - func advanceChar(): char {
+        var c = _src.[_pos]
+        _pos += 1
+        if c == '\n' {
+            _row += 1
+            _col = 1
+        } else {
+            _col += 1
+        }
+        return c
+    }
+
+    @private const func currentLoc(): CxymlLoc => CxymlLoc{
+        file: String(_origin.file.view()),
+        row: _row,
+        col: _col,
+        endRow: _row,
+        endCol: _col,
+        isExternal: _origin.isExternal
+    }
+
+    @private const func finishLoc(loc: &CxymlLoc): void {
+        loc.endRow = _row
+        loc.endCol = _col
+    }
+
+    - func makeTok(kind: TokenKind, start: u64, len: u64, loc: CxymlLoc): CxymlToken =>
+        CxymlToken{kind: kind, start: start, len: len, loc: &&loc}
+
+    - func errorTok(msg: strview): CxymlToken {
+        var loc = currentLoc()
+        if _diags != null {
+            _diags.errorView(&loc, msg)
+        }
+        return makeTok(TokenKind.Error, _pos, 0, &&loc)
+    }
+
+    - func skipWhitespace(): void {
+        while !atEnd() && isAsciiSpace(peekRawChar()) {
+            advanceChar()
+        }
+    }
+
+    // True when `_src` at `_pos` starts with `kw` followed by ASCII whitespace,
+    // `}`, or EOF. Does not advance cursor.
+    @private const func matchKeyword(kw: strview): bool {
+        var kwlen = kw.size()
+        if _src.size() - _pos < kwlen { return false }
+        if _src.substr(_pos, <i64>kwlen) != kw { return false }
+        if _pos + kwlen >= _src.size() { return true }
+        var after = _src.[_pos + kwlen]
+        return isAsciiSpace(after) || after == '}'
+    }
+
+    @private const func matchCaseKeyword(kw: strview): bool {
+        var kwlen = kw.size()
+        if _src.size() - _pos < kwlen { return false }
+        var i = 0.u64
+        while i < kwlen {
+            if !isAsciiCaseEqual(_src.[_pos + i], kw.[i]) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+
+    // Captures raw chars from `start` until matching `}}`, tracking nested `{}`
+    // and skipping Cxy `"..."` / `'...'` literals with `\` escapes. Consumes `}}`.
+    - func captureUntilClose(kind: TokenKind, start: u64, loc: CxymlLoc): CxymlToken {
+        var depth = 0.i32
+        var curLoc = &&loc
+
+        while !atEnd() {
+            var c = peekRawChar()
+            if c == '"' || c == '\'' {
+                var quote = advanceChar()
+                while !atEnd() && peekRawChar() != quote {
+                    if peekRawChar() == '\\' {
+                        advanceChar()
+                        if atEnd() { break }
+                    }
+                    advanceChar()
+                }
+                if atEnd() { break }
+                advanceChar() // closing quote
+                continue
+            }
+            if c == '{' {
+                depth += 1
+                advanceChar()
+                continue
+            }
+            if c == '}' {
+                if depth > 0 {
+                    depth -= 1
+                    advanceChar()
+                    continue
+                }
+                if _pos + 1 < _src.size() && _src.[_pos + 1] == '}' {
+                    var len = _pos - start
+                    finishLoc(&curLoc)
+                    advanceChar() // first '}'
+                    advanceChar() // second '}'
+                    return makeTok(kind, start, len, &&curLoc)
+                }
+            }
+            advanceChar()
+        }
+        return errorTok("cxyml: unterminated template directive '{{ ... }}'".s)
+    }
+
+    - func skipUntilClose(): bool {
+        while !atEnd() {
+            if peekRawChar() == '}' && _pos + 1 < _src.size() && _src.[_pos + 1] == '}' {
+                advanceChar()
+                advanceChar()
+                return true
+            }
+            advanceChar()
+        }
+        return false
+    }
+
+    // Comment: <!-- ... --> (after consuming "<!")
+    - func lexComment(start: u64, loc: CxymlLoc): CxymlToken {
+        if atEnd() || peekRawChar() != '-' {
+            return errorTok("Expected '--' after '<!'".s)
+        }
+        advanceChar()
+        if atEnd() || peekRawChar() != '-' {
+            return errorTok("Expected '--' after '<!-'".s)
+        }
+        advanceChar()
+
+        var endLoc = &&loc
+        while !atEnd() {
+            if peekRawChar() == '-' && _pos + 1 < _src.size() && _src.[_pos + 1] == '-' {
+                advanceChar()
+                advanceChar()
+                if atEnd() || peekRawChar() != '>' {
+                    return errorTok("Malformed comment closing sequence".s)
+                }
+                advanceChar()
+                finishLoc(&endLoc)
+                return makeTok(TokenKind.Comment, start, _pos - start, &&endLoc)
+            }
+            advanceChar()
+        }
+        return errorTok("Unterminated comment".s)
+    }
+
+    // DOCTYPE: <!DOCTYPE ...> (after consuming "<!")
+    - func lexDoctype(start: u64, loc: CxymlLoc): CxymlToken {
+        var i = 0.i32
+        while i < 7 { advanceChar(); i += 1 }
+
+        var endLoc = &&loc
+        while !atEnd() {
+            var c = peekRawChar()
+            if c == '"' || c == '\'' {
+                var quote = advanceChar()
+                while !atEnd() && peekRawChar() != quote {
+                    advanceChar()
+                }
+                if !atEnd() { advanceChar() }
+                continue
+            }
+            if c == '>' {
+                advanceChar()
+                finishLoc(&endLoc)
+                return makeTok(TokenKind.Doctype, start, _pos - start, &&endLoc)
+            }
+            advanceChar()
+        }
+        return errorTok("cxyml: unterminated '<!DOCTYPE>' declaration".s)
+    }
+
+    - func lexString(): CxymlToken {
+        var loc = currentLoc()
+        var quote = advanceChar()
+        var start = _pos
+
+        while !atEnd() {
+            var c = peekRawChar()
+            if c == quote {
+                var len = _pos - start
+                advanceChar()
+                finishLoc(&loc)
+                return makeTok(TokenKind.String, start, len, &&loc)
+            }
+            if c == '\0' { break }
+            advanceChar()
+        }
+        return errorTok("Unterminated string literal".s)
+    }
+
+    - func lexIdent(): CxymlToken {
+        var loc = currentLoc()
+        var start = _pos
+        advanceChar() // first char already verified with isIdentStart
+
+        while !atEnd() && isIdentContinue(peekRawChar()) {
+            advanceChar()
+        }
+        finishLoc(&loc)
+        return makeTok(TokenKind.Ident, start, _pos - start, &&loc)
+    }
+
+    - func lexText(): CxymlToken {
+        var loc = currentLoc()
+        var start = _pos
+
+        while !atEnd() {
+            var c = peekRawChar()
+            if c == '<' { break }
+            if c == '{' && _pos + 1 < _src.size() && _src.[_pos + 1] == '{' {
+                break
+            }
+            advanceChar()
+        }
+        var len = _pos - start
+        if len == 0 {
+            return makeTok(TokenKind.Eof, _pos, 0, &&loc)
+        }
+        finishLoc(&loc)
+        return makeTok(TokenKind.Text, start, len, &&loc)
+    }
+
+    - func lexInterp(): CxymlToken {
+        advanceChar() // '{'
+        advanceChar() // '{'
+
+        var loc = currentLoc()
+        var origStart = _pos
+
+        while !atEnd() && isAsciiSpace(peekRawChar()) {
+            advanceChar()
+        }
+        if atEnd() {
+            return errorTok("cxyml: unterminated interpolation '{{ ... }}'".s)
+        }
+
+        var c = peekRawChar()
+
+        // Closing directives: {{ /for }} and {{ /if }}
+        if c == '/' {
+            advanceChar()
+            if matchKeyword("for".s) {
+                var i = 0.i32
+                while i < 3 { advanceChar(); i += 1 }
+                if !skipUntilClose() {
+                    return errorTok("cxyml: unterminated '{{ /for }}'".s)
+                }
+                finishLoc(&loc)
+                return makeTok(TokenKind.CtrlEndFor, _pos, 0, &&loc)
+            }
+            if matchKeyword("if".s) {
+                var i = 0.i32
+                while i < 2 { advanceChar(); i += 1 }
+                if !skipUntilClose() {
+                    return errorTok("cxyml: unterminated '{{ /if }}'".s)
+                }
+                finishLoc(&loc)
+                return makeTok(TokenKind.CtrlEndIf, _pos, 0, &&loc)
+            }
+            return errorTok("cxyml: unknown closing directive — expected '/for' or '/if'".s)
+        }
+
+        // {{ for <var> in <expr> }}
+        if matchKeyword("for".s) {
+            var i = 0.i32
+            while i < 3 { advanceChar(); i += 1 }
+            mode = LexMode.ForVar
+            finishLoc(&loc)
+            return makeTok(TokenKind.CtrlFor, _pos, 0, &&loc)
+        }
+
+        // {{ else if <cond> }} or {{ else }}
+        if matchKeyword("else".s) {
+            var i = 0.i32
+            while i < 4 { advanceChar(); i += 1 }
+            while !atEnd() && isAsciiSpace(peekRawChar()) { advanceChar() }
+
+            if matchKeyword("if".s) {
+                i = 0
+                while i < 2 { advanceChar(); i += 1 }
+                while !atEnd() && isAsciiSpace(peekRawChar()) { advanceChar() }
+                var condLoc = currentLoc()
+                return captureUntilClose(TokenKind.CtrlElseIf, _pos, &&condLoc)
+            }
+            if !skipUntilClose() {
+                return errorTok("cxyml: unterminated '{{ else }}'".s)
+            }
+            finishLoc(&loc)
+            return makeTok(TokenKind.CtrlElse, _pos, 0, &&loc)
+        }
+
+        // {{ if <cond> }}
+        if matchKeyword("if".s) {
+            var i = 0.i32
+            while i < 2 { advanceChar(); i += 1 }
+            while !atEnd() && isAsciiSpace(peekRawChar()) { advanceChar() }
+            var condLoc = currentLoc()
+            return captureUntilClose(TokenKind.CtrlIf, _pos, &&condLoc)
+        }
+
+        // Regular {{ expr }} — preserve leading whitespace from origStart
+        return captureUntilClose(TokenKind.InterpExpr, origStart, &&loc)
+    }
+
+    // ---- Public API
+
+    func next(): CxymlToken {
+        if _hasPeek {
+            _hasPeek = false
+            return @copy _ahead
+        }
+
+        if mode != LexMode.Content {
+            skipWhitespace()
+        }
+
+        if atEnd() {
+            var loc = currentLoc()
+            return makeTok(TokenKind.Eof, _pos, 0, &&loc)
+        }
+
+        var c = peekRawChar()
+
+        // Interpolation / directives: {{ ... }}
+        if (mode == LexMode.Content || mode == LexMode.Tag) &&
+           c == '{' && _pos + 1 < _src.size() && _src.[_pos + 1] == '{' {
+            if mode != LexMode.Tag {
+                return lexInterp()
+            }
+            // Inside a tag only plain {{ expr }} is allowed
+            var loc = currentLoc()
+            var tok = lexInterp()
+            if tok.kind == TokenKind.InterpExpr || tok.kind == TokenKind.Error {
+                return tok
+            }
+            mode = LexMode.Tag
+            if _diags != null {
+                var msg = String("cxyml: ")
+                msg << tokenName(tok.kind)
+                msg << " cannot be used inside a tag; for a conditional attribute write {{ when(cond, \"name\") }}"
+                _diags.error(&loc, &&msg)
+            }
+            return makeTok(TokenKind.Error, _pos, 0, &&loc)
+        }
+
+        switch (mode) {
+            case LexMode.Content => {
+                if c == '<' {
+                    var loc = currentLoc()
+                    var openStart = _pos
+                    advanceChar() // '<'
+
+                    if peekRawChar() == '!' {
+                        advanceChar() // '!'
+                        if peekRawChar() == '-' && _pos + 1 < _src.size() && _src.[_pos + 1] == '-' {
+                            return lexComment(openStart, &&loc)
+                        }
+                        if matchCaseKeyword("doctype".s) {
+                            return lexDoctype(openStart, &&loc)
+                        }
+                        return errorTok("cxyml: expected '<!--' or '<!DOCTYPE' after '<!'".s)
+                    }
+
+                    mode = LexMode.Tag
+                    finishLoc(&loc)
+                    return makeTok(TokenKind.Open, openStart, 1, &&loc)
+                }
+                return lexText()
+            }
+
+            case LexMode.Tag => {
+                if c == '>' {
+                    var loc = currentLoc()
+                    var start = _pos
+                    advanceChar()
+                    mode = LexMode.Content
+                    finishLoc(&loc)
+                    return makeTok(TokenKind.Close, start, 1, &&loc)
+                }
+                if c == '/' {
+                    var loc = currentLoc()
+                    var start = _pos
+                    advanceChar()
+                    finishLoc(&loc)
+                    return makeTok(TokenKind.Slash, start, 1, &&loc)
+                }
+                if c == '=' {
+                    var loc = currentLoc()
+                    var start = _pos
+                    advanceChar()
+                    finishLoc(&loc)
+                    return makeTok(TokenKind.Equals, start, 1, &&loc)
+                }
+                if c == '"' || c == '\'' {
+                    return lexString()
+                }
+                if isIdentStart(c) {
+                    return lexIdent()
+                }
+                return errorTok("cxyml: unexpected character inside tag".s)
+            }
+
+            case LexMode.ForVar => {
+                if !isIdentStart(c) {
+                    return errorTok("cxyml: expected loop variable name after 'for'".s)
+                }
+                var id = lexIdent()
+                mode = LexMode.ForIn
+                return id
+            }
+
+            case LexMode.ForIn => {
+                if !matchKeyword("in".s) {
+                    return errorTok("cxyml: expected 'in' after loop variable".s)
+                }
+                var loc = currentLoc()
+                var start = _pos
+                advanceChar() // 'i'
+                advanceChar() // 'n'
+                mode = LexMode.ForExpr
+                finishLoc(&loc)
+                return makeTok(TokenKind.In, start, 2, &&loc)
+            }
+
+            case LexMode.ForExpr => {
+                var loc = currentLoc()
+                var start = _pos
+                var tok = captureUntilClose(TokenKind.InterpExpr, start, &&loc)
+                if tok.kind != TokenKind.Error {
+                    mode = LexMode.Content
+                }
+                return tok
+            }
+        }
+        return errorTok("cxyml: internal lexer error (unknown mode)".s)
+    }
+
+    func peek(): CxymlToken {
+        if !_hasPeek {
+            _ahead = next()
+            _hasPeek = true
+        }
+        return @copy _ahead
+    }
+
+    func check(kind: TokenKind): bool => peek().kind == kind
+
+    func matchTok(expected: TokenKind, out: ^CxymlToken = null): bool {
+        var t = peek()
+        if t.kind != expected { return false }
+        if out != null { (*out) = @copy t }
+        next()
+        return true
+    }
+
+    func expect(expected: TokenKind, out: ^CxymlToken = null): bool {
+        var t = next()
+        if t.kind != expected {
+            if t.kind != TokenKind.Error && _diags != null {
+                var expName = tokenName(expected)
+                var gotName = tokenName(t.kind)
+                _diags.error(&t.loc, f"cxyml: expected {expName} but found {gotName}")
+            }
+            return false
+        }
+        if out != null { (*out) = &&t }
+        return true
+    }
+
+    // Reads verbatim content of `<script>` / `<style>` up to case-insensitive `</tag`
+    // followed by `>`, `/`, ASCII whitespace, or EOF. Leaves cursor at `<`.
+    func lexRawText(tag: strview): CxymlToken {
+        var loc = currentLoc()
+        var start = _pos
+        var tagLen = tag.size()
+        _hasPeek = false
+
+        while !atEnd() {
+            if _src.[_pos] == '<' && _pos + 1 < _src.size() && _src.[_pos + 1] == '/' &&
+               _src.size() - _pos >= tagLen + 2 {
+                var same = true
+                var i = 0.u64
+                while i < tagLen {
+                    if !isAsciiCaseEqual(_src.[_pos + 2 + i], tag.[i]) {
+                        same = false
+                        break
+                    }
+                    i += 1
+                }
+                var afterPos = _pos + 2 + tagLen
+                if same && (afterPos >= _src.size() ||
+                            _src.[afterPos] == '>' ||
+                            _src.[afterPos] == '/' ||
+                            isAsciiSpace(_src.[afterPos])) {
+                    finishLoc(&loc)
+                    return makeTok(TokenKind.RawText, start, _pos - start, &&loc)
+                }
+            }
+            advanceChar()
+        }
+
+        if _diags != null {
+            _diags.error(&loc, f"cxyml: <{tag}> is not closed; expected '</{tag}>'")
+        }
+        return makeTok(TokenKind.Error, _pos, 0, &&loc)
+    }
+}
+
+// ============================================================================
+// Unit tests
+// ============================================================================
+
+test "lexer: empty, tags, attributes, and text" {
+    var origin = CxymlLoc{file: String("test.cxy"), row: 1, col: 1}
+    var diags = DiagList()
+
+    var l0 = CxymlLexer("".s, &origin, diags)
+    ok!(l0.next().kind == TokenKind.Eof)
+    ok!(!diags.hasErrors())
+
+    var src = "<div class=\"card\" disabled>Hello</div>".s
+    var l = CxymlLexer(src, &origin, diags)
+    var t = l.next(); ok!(t.kind == TokenKind.Open)
+    t = l.next(); ok!(t.kind == TokenKind.Ident && t.text(src) == "div".s)
+    t = l.next(); ok!(t.kind == TokenKind.Ident && t.text(src) == "class".s)
+    t = l.next(); ok!(t.kind == TokenKind.Equals)
+    t = l.next(); ok!(t.kind == TokenKind.String && t.text(src) == "card".s)
+    t = l.next(); ok!(t.kind == TokenKind.Ident && t.text(src) == "disabled".s)
+    t = l.next(); ok!(t.kind == TokenKind.Close)
+    t = l.next(); ok!(t.kind == TokenKind.Text && t.text(src) == "Hello".s)
+    t = l.next(); ok!(t.kind == TokenKind.Open && l.peekRawChar() == '/')
+    t = l.next(); ok!(t.kind == TokenKind.Slash)
+    t = l.next(); ok!(t.kind == TokenKind.Ident && t.text(src) == "div".s)
+    t = l.next(); ok!(t.kind == TokenKind.Close)
+    t = l.next(); ok!(t.kind == TokenKind.Eof)
+    ok!(!diags.hasErrors())
+}
+
+test "lexer: interpolations, nested braces, string quotes, and control directives" {
+    var origin = CxymlLoc{file: String("test.cxy"), row: 1, col: 1}
+    var diags = DiagList()
+
+    // Braces inside string literal inside {{ ... }}
+    var s1 = "{{ x == \"{\" ? \"a\" : \"}}\" }}".s
+    var l1 = CxymlLexer(s1, &origin, diags)
+    var t1 = l1.next()
+    ok!(t1.kind == TokenKind.InterpExpr)
+    ok!(t1.text(s1) == " x == \"{\" ? \"a\" : \"}}\" ".s)
+    ok!(!diags.hasErrors())
+
+    // {{ for item in items }} ... {{ /for }}
+    var s2 = "{{ for item in _items }}hi{{ /for }}".s
+    var l2 = CxymlLexer(s2, &origin, diags)
+    ok!(l2.next().kind == TokenKind.CtrlFor)
+    var vTok = l2.next(); ok!(vTok.kind == TokenKind.Ident && vTok.text(s2) == "item".s)
+    ok!(l2.next().kind == TokenKind.In)
+    var eTok = l2.next(); ok!(eTok.kind == TokenKind.InterpExpr && eTok.text(s2).trim() == "_items".s)
+    var txTok = l2.next(); ok!(txTok.kind == TokenKind.Text && txTok.text(s2) == "hi".s)
+    ok!(l2.next().kind == TokenKind.CtrlEndFor)
+    ok!(l2.next().kind == TokenKind.Eof)
+    ok!(!diags.hasErrors())
+
+    // {{ if a }} ... {{ else if b }} ... {{ else }} ... {{ /if }}
+    var s3 = "{{ if a }}1{{ else if b }}2{{ else }}3{{ /if }}".s
+    var l3 = CxymlLexer(s3, &origin, diags)
+    var c1 = l3.next(); ok!(c1.kind == TokenKind.CtrlIf && c1.text(s3).trim() == "a".s)
+    ok!(l3.next().kind == TokenKind.Text)
+    var c2 = l3.next(); ok!(c2.kind == TokenKind.CtrlElseIf && c2.text(s3).trim() == "b".s)
+    ok!(l3.next().kind == TokenKind.Text)
+    ok!(l3.next().kind == TokenKind.CtrlElse)
+    ok!(l3.next().kind == TokenKind.Text)
+    ok!(l3.next().kind == TokenKind.CtrlEndIf)
+    ok!(!diags.hasErrors())
+
+    // Word boundary: `format()` must NOT match `for`
+    var s4 = "{{ format(x) }}".s
+    var l4 = CxymlLexer(s4, &origin, diags)
+    var t4 = l4.next()
+    ok!(t4.kind == TokenKind.InterpExpr && t4.text(s4) == " format(x) ".s)
+    ok!(!diags.hasErrors())
+}
+
+test "lexer: comments, doctype, raw text, and directive-in-tag error" {
+    var origin = CxymlLoc{file: String("test.cxy"), row: 1, col: 1}
+    var diags = DiagList()
+
+    var s1 = "<!DOCTYPE html><!-- ignore -->".s
+    var l1 = CxymlLexer(s1, &origin, diags)
+    var d1 = l1.next(); ok!(d1.kind == TokenKind.Doctype && d1.text(s1) == "<!DOCTYPE html>".s)
+    var c1 = l1.next(); ok!(c1.kind == TokenKind.Comment)
+    ok!(!diags.hasErrors())
+
+    // Raw text up to </SCRIPT>
+    var s2 = "<script>if (a < b) { f(\"{{x}}\"); }</SCRIPT>".s
+    var l2 = CxymlLexer(s2, &origin, diags)
+    ok!(l2.next().kind == TokenKind.Open)
+    ok!(l2.next().kind == TokenKind.Ident)
+    ok!(l2.next().kind == TokenKind.Close)
+    var raw = l2.lexRawText("script".s)
+    ok!(raw.kind == TokenKind.RawText && raw.text(s2) == "if (a < b) { f(\"{{x}}\"); }".s)
+    ok!(!diags.hasErrors())
+
+    // Directive inside tag produces error
+    var dErr = DiagList()
+    var s3 = "<div {{ if x }}hidden{{ /if }}>".s
+    var l3 = CxymlLexer(s3, &origin, dErr)
+    ok!(l3.next().kind == TokenKind.Open)
+    ok!(l3.next().kind == TokenKind.Ident)
+    ok!(l3.next().kind == TokenKind.Error)
+    ok!(dErr.hasErrors())
+}
