@@ -19,11 +19,11 @@ builds:
     entry: examples/page.cxy
     output: page
 
-dependencies: []
-
-dev-dependencies:
+dependencies:
   - name: cxy-core
     path: ../cxy-core
+
+dev-dependencies: []
 
 tests:
   - file: "src/*.cxy"
@@ -83,8 +83,6 @@ install:
         - "src/plugin/**/*.c"
         - "src/plugin/**/*.h"
     required: true
-
-install-dev:
   - name: cxyml2
     plugin:
       entry: src/plugin2/index.cxy
