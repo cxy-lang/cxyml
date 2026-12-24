@@ -7,7 +7,7 @@ package:
 
 builds:
   cxyml-plugin:
-    entry: src/plugin/index.c
+    entry: src/plugin/index.cxy
     output: cxyml
   users-example:
     entry: examples/users.cxy
@@ -32,16 +32,16 @@ tests:
 scripts:
   build-tests:
     inputs:
-      - src/plugin/lexer.c
-      - src/plugin/parser.c
-      - src/plugin/codegen.c
+      - src/plugin-c/lexer.c
+      - src/plugin-c/parser.c
+      - src/plugin-c/codegen.c
       - "tests/**/test_harness.h"
       - "tests/**/*.c"
     outputs:
       - "{{BUILD_DIR}}/cxyml-tests"
     command: |
-      SOURCES="{{SOURCE_DIR}}/src/plugin/lexer.c {{SOURCE_DIR}}/src/plugin/parser.c \
-        {{SOURCE_DIR}}/src/plugin/codegen.c"
+      SOURCES="{{SOURCE_DIR}}/src/plugin-c/lexer.c {{SOURCE_DIR}}/src/plugin-c/parser.c \
+        {{SOURCE_DIR}}/src/plugin-c/codegen.c"
       CFLAGS="-I $CXY_ROOT/include -L $CXY_ROOT/lib -l cxy-plugin"
       if [ $(uname) = "Darwin" ]; then
         CFLAGS="$CFLAGS -D_DARWIN_C_SOURCE"
@@ -53,39 +53,24 @@ scripts:
     command: "{{BUILD_DIR}}/cxyml-tests"
   build-plugin:
     inputs:
-      - "src/**/*.c"
+      - "src/plugin/**/*.cxy"
     outputs:
-      - "{{BUILD_DIR}}/cxyml-plugin"
-    command: |
-      cxy build --plugin {{SOURCE_DIR}}/src/plugin/index.c \
-        --build-dir {{BUILD_DIR}} -o cxyml
-  build-plugin2:
-    inputs:
-      - "src/plugin2/**/*.cxy"
-    outputs:
-      - "{{BUILD_DIR}}/plugins/cxyml2"
+      - "{{BUILD_DIR}}/plugins/cxyml"
     command: |
       mkdir -p {{BUILD_DIR}}/plugins
-      cxy build --plugin {{SOURCE_DIR}}/src/plugin2/index.cxy \
-        --build-dir {{BUILD_DIR}}/plugins -o cxyml2
-  test-plugin2:
+      cxy build --plugin {{SOURCE_DIR}}/src/plugin/index.cxy \
+        --build-dir {{BUILD_DIR}}/plugins -o cxyml
+  test-plugin:
     command: |
-      cxy test {{SOURCE_DIR}}/src/plugin2/lexer.cxy
-      cxy test {{SOURCE_DIR}}/src/plugin2/parser.cxy
-      cxy test {{SOURCE_DIR}}/src/plugin2/codegen.cxy
+      cxy test {{SOURCE_DIR}}/src/plugin/lexer.cxy
+      cxy test {{SOURCE_DIR}}/src/plugin/parser.cxy
+      cxy test {{SOURCE_DIR}}/src/plugin/codegen.cxy
 
 
 install:
   - name: cxyml
     plugin:
-      entry: src/plugin/index.c
+      entry: src/plugin/index.cxy
       inputs:
-        - "src/plugin/**/*.c"
-        - "src/plugin/**/*.h"
+        - "src/plugin/**/*.cxy"
     required: true
-  - name: cxyml2
-    plugin:
-      entry: src/plugin2/index.cxy
-      inputs:
-        - "src/plugin2/**/*.cxy"
-    required: false

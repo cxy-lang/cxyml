@@ -122,6 +122,7 @@ pub func isVoidTag(tag: strview): bool {
            tag == "param" || tag == "source" || tag == "track" || tag == "wbr"
 }
 
+@scoped
 struct _Quote[T] {
     _value: &const T
     func `init`(value: &const T) {
@@ -164,6 +165,7 @@ pub func when[T](cond: bool, value: T): T? {
 /// - text (the default): HTML-escapes `& < > " '` like `htmlEscape`;
 /// - attribute name (`nameMode`): drops every byte `isAttributeNameChar` refuses; in list mode whitespace is
 ///   kept as a separator, so a string can carry several flag names (`"disabled hidden"`).
+@scoped
 pub class CxymlOutputStream : OutputStream {
     - _os: &OutputStream
     - _names: u8 = 0
@@ -378,20 +380,20 @@ macro cxymlRenderAttribute(OS, XMLSTREAM, ARGS) = (module.renderAttribute(OS!, X
 /// `render(os)` contract. Classes that use `cxyml::render` usually extend `View` (or ui-kit's SsrPageComponent).
 pub class ViewBase {
     - _attributes: AttributeMap = null;
-    - _parent: &This? = null;
-    - _rootParent: &This? = null;
+    - _parent: @weak This = Weak[This]();
+    - _rootParent: @weak This = Weak[This]();
 
     /// Sets the parent view. The generated code calls it with `this` before rendering a component or an
     /// `<@insert>`ed view. Clears the cached root, so `rootParent` looks it up again.
     @inline
     func setParent(parent: &This): void {
-        _parent = parent
-        _rootParent = null
+        _parent = Weak[This](parent)
+        _rootParent = Weak[This]()
     }
 
     /// The parent view, or null for a root.
     @inline
-    const func parent() => _parent
+    func parent(): This? => _parent.upgrade()
 
     /// Hook called by `<@id:tag ...>` markup (for example `<@record:div>`) just before the tag is written, with
     /// `id` the part before the colon and `tag` the element name. Does nothing unless overridden.
@@ -400,22 +402,24 @@ pub class ViewBase {
     /// The top-most ancestor (the view with no parent), or null when this view has no parent. Cached after the
     /// first call; `setParent` clears the cache.
     @inline
-    func rootParent() {
-        if _rootParent {
-            return _rootParent
+    func rootParent(): This? {
+        var cached = _rootParent.upgrade()
+        if cached {
+            return &&cached
         }
-        if !_parent {
+        var first = _parent.upgrade()
+        if !first {
             return null
         }
 
-        var p = _parent
-        while p {
-            var next = (*p)._parent
+        var p: This = &&*first
+        while true {
+            var next = p._parent.upgrade()
             if !next {
-                _rootParent = p
-                return p
+                _rootParent = Weak[This](&p)
+                return &&p
             }
-            p = next
+            p = &&*next
         }
         return null
     }
@@ -546,8 +550,8 @@ pub class View: ViewBase {
         if (_children == null) {
             _children = Vector[ViewBase]()
         }
-        child._parent = this
-        child._rootParent = null
+        child._parent = Weak[ViewBase](this)
+        child._rootParent = Weak[ViewBase]()
         _children.push(&&child)
     }
 
@@ -556,8 +560,8 @@ pub class View: ViewBase {
         if (_children == null || index >= _children.size()) {
             return false
         }
-        _children.[index as i32]._parent = null
-        _children.[index as i32]._rootParent = null
+        _children.[index as i32]._parent = Weak[ViewBase]()
+        _children.[index as i32]._rootParent = Weak[ViewBase]()
         _children.removeAt(index as i32)
         return true
     }
@@ -566,8 +570,8 @@ pub class View: ViewBase {
     func clearChildren(): void {
         if (_children != null) {
             for (child: _children) {
-                child.0._parent = null
-                child.0._rootParent = null
+                child.0._parent = Weak[ViewBase]()
+                child.0._rootParent = Weak[ViewBase]()
             }
             _children.clear()
         }
@@ -622,9 +626,10 @@ pub class View: ViewBase {
 
     /// The parent view, or null for a root.
     @inline
-    const func parent() => _parent
+    func parent(): ViewBase? => _parent.upgrade()
 }
 
+@scoped
 struct _HxNotEmpty[T] {
     _name: string
     _value: &const T

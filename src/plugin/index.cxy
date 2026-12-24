@@ -1,6 +1,6 @@
-module cxyml2_plugin
+module cxyml_plugin
 
-// Native Cxy compiler plugin (`cxyml2`) targeting `cxy-cxy`'s v2 plugin ABI/SDK.
+// Native Cxy compiler plugin (`cxyml`) targeting `cxy-cxy`'s v2 plugin ABI/SDK.
 //
 // Registered parse-phase action:
 //   cxyml::render("markup")

@@ -1,7 +1,7 @@
-module cxyml2_types
+module cxyml_types
 
 // Shared types, ASCII classifiers, HTML tag predicates, source locations,
-// diagnostics, token kinds, and flat parse-tree storage for the native `cxyml2`
+// diagnostics, token kinds, and flat parse-tree storage for the native `cxyml`
 // compiler plugin.
 
 import { Vector } from "stdlib/vector.cxy"

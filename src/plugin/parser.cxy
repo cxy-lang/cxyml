@@ -1,6 +1,6 @@
-module cxyml2_parser
+module cxyml_parser
 
-// Markup parser for the native `cxyml2` plugin.
+// Markup parser for the native `cxyml` plugin.
 //
 // Builds a self-contained `CxymlDoc` (flat node/attr tables) from the token
 // stream produced by `CxymlLexer`, matching the exact grammar, whitespace

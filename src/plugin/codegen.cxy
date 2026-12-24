@@ -1,6 +1,6 @@
-module cxyml2_codegen
+module cxyml_codegen
 
-// Direct CST/AST code generator for the native `cxyml2` plugin.
+// Direct CST/AST code generator for the native `cxyml` plugin.
 //
 // Walks a `CxymlDoc` and emits Cxy statements into an `@cxy-core` `AstBuilder`
 // wrapped in `SourceFile -> BlockStmt` (zero re-lexing/re-parsing of generated

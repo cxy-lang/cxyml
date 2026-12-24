@@ -1,6 +1,6 @@
-module cxyml2_lexer
+module cxyml_lexer
 
-// Markup lexer for the native `cxyml2` plugin.
+// Markup lexer for the native `cxyml` plugin.
 //
 // Tokenizes XML-like cxyml markup while capturing `{{ ... }}` expressions as
 // raw slices (respecting nested braces and Cxy string/char literals) for
