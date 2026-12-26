@@ -25,8 +25,10 @@ pub struct CxymlNames {
     xmlStream: Name = 0
     cxymlOutputStream: Name = 0
     cxymlRenderAttribute: Name = 0
-    action: Name = 0
-    setParent: Name = 0
+    scope: Name = 0
+    cxymlRenderScope: Name = 0
+    cxymlDispatch: Name = 0
+    cxymlInsertView: Name = 0
     render: Name = 0
 }
 
@@ -174,6 +176,9 @@ class CodegenCtx {
     - _isDefaultOs = true;
     - _osTree: SyntaxTree = null;
     - _osRootIdx: u32 = NO_ELEMENT;
+    - _isDefaultScope = true;
+    - _scopeTree: SyntaxTree = null;
+    - _scopeRootIdx: u32 = NO_ELEMENT;
     - _varCounter = 0.u32;
     - _staticBuf = "".S;
 
@@ -182,7 +187,8 @@ class CodegenCtx {
         b: AstBuilder,
         names: CxymlNames,
         diags: DiagList,
-        osRefText: strview
+        osRefText: strview,
+        scopeRefText: strview
     ) {
         _doc = doc
         _b = b
@@ -196,6 +202,16 @@ class CodegenCtx {
             if pe.ok {
                 _osTree = pe.tree
                 _osRootIdx = pe.rootIdx
+            }
+        }
+        if scopeRefText.empty() || scopeRefText == "scope".s {
+            _isDefaultScope = true
+        } else {
+            _isDefaultScope = false
+            var pe = parseCxyExpr(scopeRefText, &CxymlLoc{}, diags)
+            if pe.ok {
+                _scopeTree = pe.tree
+                _scopeRootIdx = pe.rootIdx
             }
         }
     }
@@ -214,6 +230,43 @@ class CodegenCtx {
         } else {
             _b.pathIdent("os".s, _names.os)
         }
+    }
+
+    - func emitScopeRef(): void {
+        if !_isDefaultScope && _scopeTree != null && _scopeRootIdx != NO_ELEMENT {
+            _b.graftSubtree(_scopeTree, _scopeRootIdx)
+        } else {
+            _b.pathIdent("scope".s, _names.scope)
+        }
+    }
+
+    // `var <frameName> = cxymlRenderScope!(this, scope)`, then `<viewName>.render(os, &<frameName>)`.
+    - func emitScopedRender(viewName: strview, viewNameId: Name): void {
+        var frameName = String(viewName)
+        frameName << "Scope"
+        var frameNameId = _b.internName(frameName.view())
+
+        _b.startVarDecl(frameName.view(), false, frameNameId)
+        _b.startMacroCall("cxymlRenderScope".s, _names.cxymlRenderScope)
+        _b.pathThis()
+        _b.comma()
+        emitScopeRef()
+        _b.finishMacroCall()
+        _b.finishVarDecl()
+
+        _b.startExprStmt()
+        _b.startCall()
+        _b.path2(viewName, "render".s, viewNameId, _names.render)
+        _b.startArgList()
+        emitOsRef()
+        _b.comma()
+        _b.startNode(SyntaxKind.PrefixExpr)
+        _b.punct(SyntaxKind.BAnd, "&".s)
+        _b.pathIdent(frameName.view(), frameNameId)
+        _b.finishNode()
+        _b.finishArgList()
+        _b.finishNode()
+        _b.finishExprStmt()
     }
 
     - func emitXmlStreamRef(): void {
@@ -274,15 +327,17 @@ class CodegenCtx {
 
     - func emitActionCall(actionId: strview, tag: strview): void {
         flushStatic()
+        // cxymlDispatch!(scope, this, "id", "tag")
         _b.startExprStmt()
-        _b.startCall()
-        _b.pathThisMember("action".s, _names.action)
-        _b.startArgList()
+        _b.startMacroCall("cxymlDispatch".s, _names.cxymlDispatch)
+        emitScopeRef()
+        _b.comma()
+        _b.pathThis()
+        _b.comma()
         _b.stringLit(actionId)
         _b.comma()
         _b.stringLit(tag)
-        _b.finishArgList()
-        _b.finishNode() // CallExpr
+        _b.finishMacroCall()
         _b.finishExprStmt()
     }
 
@@ -523,25 +578,7 @@ class CodegenCtx {
         _b.finishNode() // CallExpr
         _b.finishVarDecl()
 
-        // _cxymlN.setParent(this)
-        _b.startExprStmt()
-        _b.startCall()
-        _b.path2(varName.view(), "setParent".s, varNameId, _names.setParent)
-        _b.startArgList()
-        _b.pathThis()
-        _b.finishArgList()
-        _b.finishNode()
-        _b.finishExprStmt()
-
-        // _cxymlN.render(osRef)
-        _b.startExprStmt()
-        _b.startCall()
-        _b.path2(varName.view(), "render".s, varNameId, _names.render)
-        _b.startArgList()
-        emitOsRef()
-        _b.finishArgList()
-        _b.finishNode()
-        _b.finishExprStmt()
+        emitScopedRender(varName.view(), varNameId)
 
         _b.finishBlockStmt()
         return true
@@ -562,30 +599,14 @@ class CodegenCtx {
 
         _b.startBlockStmt()
 
-        // var _cxymlN = viewExpr
+        // var _cxymlN = cxymlInsertView!(viewExpr): an owner of the view, so a `&const` borrow renders
         _b.startVarDecl(varName.view(), false, varNameId)
+        _b.startMacroCall("cxymlInsertView".s, _names.cxymlInsertView)
         _b.graftSubtree(pe.tree, pe.rootIdx)
+        _b.finishMacroCall()
         _b.finishVarDecl()
 
-        // _cxymlN.setParent(this)
-        _b.startExprStmt()
-        _b.startCall()
-        _b.path2(varName.view(), "setParent".s, varNameId, _names.setParent)
-        _b.startArgList()
-        _b.pathThis()
-        _b.finishArgList()
-        _b.finishNode()
-        _b.finishExprStmt()
-
-        // _cxymlN.render(osRef)
-        _b.startExprStmt()
-        _b.startCall()
-        _b.path2(varName.view(), "render".s, varNameId, _names.render)
-        _b.startArgList()
-        emitOsRef()
-        _b.finishArgList()
-        _b.finishNode()
-        _b.finishExprStmt()
+        emitScopedRender(varName.view(), varNameId)
 
         _b.finishBlockStmt()
         return true
@@ -746,9 +767,10 @@ pub func generateDocument(
     osRefText: strview,
     b: AstBuilder,
     names: CxymlNames,
-    diags: DiagList
+    diags: DiagList,
+    scopeRefText: strview = "scope".s
 ): bool {
-    var cg = CodegenCtx(doc, b, names, diags, osRefText)
+    var cg = CodegenCtx(doc, b, names, diags, osRefText, scopeRefText)
     if diags != null && diags.hasErrors() {
         return false
     }
@@ -758,6 +780,12 @@ pub func generateDocument(
 // ============================================================================
 // Unit tests
 // ============================================================================
+
+// The source text of what `b` built.
+func builtText(b: AstBuilder): String {
+    var tree = b.toTree()
+    return tree.renderText()
+}
 
 test "codegen: static folding, dynamic interpolation, and custom stream" {
     var origin = CxymlLoc{file: "test.cxy".S, row: 1, col: 1}
@@ -769,7 +797,7 @@ test "codegen: static folding, dynamic interpolation, and custom stream" {
     var b1 = AstBuilder(interner)
     ok!(generateDocument(doc1, "os".s, b1, CxymlNames{}, d1))
     ok!(!d1.hasErrors())
-    var t1 = b1.text()
+    var t1 = builtText(b1)
     ok!(!t1.contains("_xmlStream".s))
     ok!(t1.contains("os << \"<div class=\\\"card\\\"><br /><span>Hi</span><i></i></div>\"".s))
 
@@ -779,7 +807,7 @@ test "codegen: static folding, dynamic interpolation, and custom stream" {
     var b2 = AstBuilder(interner)
     ok!(generateDocument(doc2, "pkg.out".s, b2, CxymlNames{}, d2))
     ok!(!d2.hasErrors())
-    var t2 = b2.text()
+    var t2 = builtText(b2)
     ok!(t2.contains("var _xmlStream = cxymlOutputStream!(pkg.out)".s))
     ok!(t2.contains("pkg.out << \"<p>Hi \"".s))
     ok!(t2.contains("_xmlStream << _name".s))
@@ -818,16 +846,35 @@ test "codegen: components, insert, action hooks, if/for, and unnamed attrs" {
     var b = AstBuilder(interner)
     ok!(generateDocument(doc, "os".s, b, CxymlNames{}, diags))
     ok!(!diags.hasErrors())
-    var txt = b.text()
-    ok!(txt.contains("this.action(\"rec\", \"div\")".s))
+    var txt = builtText(b)
+    ok!(txt.contains("cxymlDispatch!(scope, this, \"rec\", \"div\")".s))
     ok!(txt.contains("cxymlRenderAttribute!(os, _xmlStream, _extra)".s))
     ok!(txt.contains("title=\\\"say &quot;hi&quot;\\\"".s))
     ok!(txt.contains("var _cxyml0 = Badge(_lbl, \"ok\")".s))
-    ok!(txt.contains("_cxyml0.setParent(this)".s))
-    ok!(txt.contains("_cxyml0.render(os)".s))
-    ok!(txt.contains("var _cxyml1 = _child".s))
+    ok!(txt.contains("var _cxyml0Scope = cxymlRenderScope!(this, scope)".s))
+    ok!(txt.contains("_cxyml0.render(os, &_cxyml0Scope)".s))
+    ok!(txt.contains("var _cxyml1 = cxymlInsertView!(_child)".s))
+    ok!(txt.contains("_cxyml1.render(os, &_cxyml1Scope)".s))
+    ok!(!txt.contains("setParent".s))
     ok!(txt.contains("for (var x in _xs)".s))
     ok!(txt.contains("else if (_b)".s))
+}
+
+test "codegen: a named scope is used for frames and actions" {
+    var origin = CxymlLoc{file: "test.cxy".S, row: 1, col: 1}
+    var interner = Interner()
+    var diags = DiagList()
+    var doc = parseMarkup("<@rec:p><Badge /><@insert view={{ _v }} /></@rec:p>".s, &origin, diags)
+    ok!(!diags.hasErrors())
+    var b = AstBuilder(interner)
+    ok!(generateDocument(doc, "out".s, b, CxymlNames{}, diags, "sc".s))
+    ok!(!diags.hasErrors())
+    var txt = builtText(b)
+    ok!(txt.contains("cxymlDispatch!(sc, this, \"rec\", \"p\")".s))
+    ok!(txt.contains("var _cxyml0Scope = cxymlRenderScope!(this, sc)".s))
+    ok!(txt.contains("_cxyml0.render(out, &_cxyml0Scope)".s))
+    ok!(txt.contains("var _cxyml1Scope = cxymlRenderScope!(this, sc)".s))
+    ok!(!txt.contains("scope".s))
 }
 
 test "codegen: diagnostics for event handlers, component errors, and invalid expressions" {

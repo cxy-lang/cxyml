@@ -1,12 +1,12 @@
 // End-to-end tests: markup compiled by the cxyml plugin and rendered.
 import plugin "cxyml" as cxyml
-import { View, when } from "../../src/view.cxy"
+import { View, ViewBase, RenderScope, dispatch, when } from "../../src/view.cxy"
 
 class Text1: View {
     - _name: String
     func `init`(name: String) { _name = &&name }
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("<p>Hi {{ _name }}</p>")
     }
 }
@@ -24,7 +24,7 @@ class BareAttr: View {
         _on = on
     }
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("""<div {{ _extra }} {{ when(_on, ("data-x", &_extra)) }}></div>""")
     }
 }
@@ -44,7 +44,7 @@ class QuotedValue: View {
     - _cls: String
     func `init`(cls: String) { _cls = &&cls }
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("""<p class="box {{ _cls }} end" title='say "hi"'>x</p>""")
     }
 }
@@ -57,7 +57,7 @@ test "a quoted value interpolates, escapes and re-quotes" {
 class Tags: View {
     func `init`() {}
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("""
             <div><input type="text"><br><span>s</span><i /></div>
         """)
@@ -72,7 +72,7 @@ test "void tags without a slash and self-closed non-void tags" {
 class Script: View {
     func `init`() {}
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("""<script>if (a<b) { f("{{x}}"); }</script><pre>  a
   b</pre>""")
     }
@@ -87,7 +87,7 @@ class Spent: View {
     - _cost: bool
     func `init`(cost: bool) { _cost = cost }
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("""<p>Spent {{ if _cost }}$5{{ /if }}</p>""")
     }
 }
@@ -101,7 +101,7 @@ class Braces: View {
     - _s: String
     func `init`(s: String) { _s = &&s }
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("""<p>{{ _s == "{" ? "open" : "}}" }}</p>""")
     }
 }
@@ -114,7 +114,7 @@ test "braces inside a string in an expression" {
 class Inner: View {
     func `init`() {}
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("<b>in</b>")
     }
 }
@@ -123,7 +123,7 @@ class Outer: View {
     - _inner: Inner
     func `init`() { _inner = Inner() }
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("""<div><@insert view={{ _inner }}></div><p>after</p>""")
     }
 }
@@ -135,11 +135,198 @@ test "insert does not swallow the parent's closing tag" {
 class EndsLikeFile: View {
     func `init`() {}
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("<p>see notes.cxyml</p>")
     }
 }
 
 test "inline markup ending in .cxyml is not a file path" {
     ok!(EndsLikeFile().renderToString() == "<p>see notes.cxyml</p>")
+}
+
+// ---------------------------------------------------------------------------
+// Render scope: parentage comes from where a view is rendered
+// ---------------------------------------------------------------------------
+
+// Writes `[parent/root]` from its render scope: the ids of `scope.view` and `scope.root`, or `[none]`.
+class Who: View {
+    func `init`() {}
+    @override
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
+        if !scope {
+            os << "[none]"
+            return
+        }
+        var parent = scope&.view
+        var root = scope&.root
+        var parentId = parent.getId()
+        var rootId = root.getId()
+        os << "[" << parentId << "/" << rootId << "]"
+    }
+}
+
+class Holder: View {
+    - _child: ViewBase
+    func `init`(id: String, child: ViewBase) {
+        setId(&&id)
+        _child = &&child
+    }
+    @override
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
+        cxyml::render("<i><@insert view={{ _child }} /></i>")
+    }
+}
+
+class TwoPlaces: View {
+    - _a: Holder
+    - _b: Holder
+    func `init`(shared: ViewBase) {
+        setId("page".S)
+        _a = Holder("a".S, @copy shared)
+        _b = Holder("b".S, @copy shared)
+    }
+    @override
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
+        cxyml::render("<@insert view={{ _a }} /><@insert view={{ _b }} />")
+    }
+}
+
+test "a view inserted in two places sees the right parent in each" {
+    var who: ViewBase = Who()
+    var page = TwoPlaces(@copy who)
+    ok!(page.renderToString() == "<i>[a/page]</i><i>[b/page]</i>")
+}
+
+test "a view rendered with no scope has no parent" {
+    ok!(Who().renderToString() == "[none]")
+}
+
+class Named: View {
+    func `init`(id: String) { setId(&&id) }
+    @override
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
+        cxyml::render("<Who />")
+    }
+}
+
+test "a component's parent is the view whose template has it" {
+    var v = Named("n".S)
+    ok!(v.renderToString() == "[n/n]")
+}
+
+test "a View's children render with the View as parent" {
+    var box = View()
+    box.setId("box".S)
+    box.addChild(Who())
+    ok!(box.renderToString() == "[box/box]")
+}
+
+test "the frames of a chain share the root" {
+    var top = View()
+    var mid = View()
+    top.setId("top".S)
+    mid.setId("mid".S)
+    var first = RenderScope(&top)
+    var second = RenderScope(&mid, &first)
+    var topParent = first.parent()
+    ok!(!topParent)
+    var secondParent = second.parent()
+    ok!(secondParent && secondParent&.getId() == "top".S)
+    var root = second.root
+    ok!(root.getId() == "top".S)
+}
+
+// Counts `ping` actions; handles them when `handles` is set.
+class Relay: View {
+    - _child: ViewBase
+    hits = 0
+    handles = false
+    func `init`(handling: bool, child: ViewBase) {
+        handles = handling
+        _child = &&child
+    }
+    @override
+    func action(id: strview, tag: strview): bool {
+        if id == "ping".s && tag == "p".s {
+            hits = hits + 1
+            return handles
+        }
+        return false
+    }
+    @override
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
+        cxyml::render("<@insert view={{ _child }} />")
+    }
+}
+
+class Pinger: View {
+    hits = 0
+    handles = false
+    func `init`(handling: bool) { handles = handling }
+    @override
+    func action(id: strview, @unused tag: strview): bool {
+        if id == "ping".s {
+            hits = hits + 1
+            return handles
+        }
+        return false
+    }
+    @override
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
+        cxyml::render("<@ping:p>x</@ping:p>")
+    }
+}
+
+test "an action goes up to the nearest handler and stops there" {
+    var leaf = Pinger(false)
+    var mid = Relay(false, @copy leaf)
+    var top = Relay(true, @copy mid)
+    ok!(top.renderToString() == "<p>x</p>")
+    ok!(leaf.hits == 1)
+    ok!(mid.hits == 1)
+    ok!(top.hits == 1)
+
+    mid.handles = true
+    ok!(top.renderToString() == "<p>x</p>")
+    ok!(leaf.hits == 2)
+    ok!(mid.hits == 2)
+    ok!(top.hits == 1)
+
+    leaf.handles = true
+    ok!(top.renderToString() == "<p>x</p>")
+    ok!(leaf.hits == 3)
+    ok!(mid.hits == 2)
+    ok!(top.hits == 1)
+}
+
+test "with no scope an action reaches only the view itself" {
+    var leaf = Pinger(false)
+    ok!(leaf.renderToString() == "<p>x</p>")
+    ok!(leaf.hits == 1)
+    var other = View()
+    ok!(!dispatch(null, &other, "ping".s, "p".s))
+}
+
+// Borrows the view it inserts, as ui-kit's CommentBody borrows a comment's body.
+@scoped
+class Borrower: View {
+    - _body: &const ViewBase
+    func `init`(id: String, body: &const ViewBase) {
+        setId(&&id)
+        _body = body
+    }
+    @override
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
+        cxyml::render("<q><@insert view={{ _body }} /></q>")
+    }
+}
+
+func renderBorrowed(body: &const ViewBase): String {
+    var b = Borrower("lend".S, body)
+    return b.renderToString()
+}
+
+test "a view borrowed as &const can be inserted" {
+    var who = Who()
+    ok!(renderBorrowed(&who) == "<q>[lend/lend]</q>")
 }

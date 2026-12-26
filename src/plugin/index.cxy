@@ -6,6 +6,10 @@ module cxyml_plugin
 //   cxyml::render("markup")
 //   cxyml::render("path/to/file.cxyml")
 //   cxyml::render(stream, "markup_or_file.cxyml")
+//   cxyml::render(stream, scope, "markup_or_file.cxyml")
+//
+// Generated code writes to `os` and passes the render scope `scope` to children and actions, unless the call names
+// the stream (and the scope) itself.
 
 import { HashMap } from "stdlib/hash.cxy"
 import { readAll, Stat, stat as osStat } from "stdlib/os.cxy"
@@ -146,20 +150,24 @@ func renderAction(rawCtx: ^const CxyPluginActionCtx, userData: ^void): bool {
     var ctx = PluginCtx.of(rawCtx)
     var argc = ctx.argCount()
     if argc == 0 {
-        ctx.error("cxyml::render: expected (\"markup\") or (stream, \"markup\")".s)
+        ctx.error("cxyml::render: expected (\"markup\"), (stream, \"markup\") or (stream, scope, \"markup\")".s)
         return false
     }
-    if argc > 2 {
-        var extra = ctx.arg(2)
+    if argc > 3 {
+        var extra = ctx.arg(3)
         var sp = extra ? extra&.span() : ctx.callSiteSpan()
-        ctx.errorAt(sp, "cxyml::render: too many arguments — expected (\"markup\") or (stream, \"markup\")".s)
+        ctx.errorAt(
+            sp,
+            "cxyml::render: too many arguments — expected (\"markup\"), (stream, \"markup\") or (stream, scope, \"markup\")".s
+        )
         return false
     }
 
     var osRefText = "os".s
+    var scopeRefText = "scope".s
     var markupArg = *ctx.arg(0)
 
-    if argc == 2 {
+    if argc >= 2 {
         var streamArg = *ctx.arg(0)
         if !streamArg.isIdent() && !streamArg.isPath() {
             ctx.errorAt(
@@ -170,6 +178,19 @@ func renderAction(rawCtx: ^const CxyPluginActionCtx, userData: ^void): bool {
         }
         osRefText = streamArg.raw()
         markupArg = *ctx.arg(1)
+    }
+
+    if argc == 3 {
+        var scopeArg = *ctx.arg(1)
+        if !scopeArg.isIdent() && !scopeArg.isPath() {
+            ctx.errorAt(
+                scopeArg.span(),
+                "cxyml::render: scope argument must be a plain variable or path (e.g. 'sc' or 'this.frame')".s
+            )
+            return false
+        }
+        scopeRefText = scopeArg.raw()
+        markupArg = *ctx.arg(2)
     }
 
     if !markupArg.isString() {
@@ -208,7 +229,7 @@ func renderAction(rawCtx: ^const CxyPluginActionCtx, userData: ^void): bool {
     }
 
     var b = ctx.newBuilder()
-    if !generateDocument(doc, osRefText, b, S_NAMES, diags) {
+    if !generateDocument(doc, osRefText, b, S_NAMES, diags, scopeRefText) {
         reportDiags(&ctx, markupArg.span(), diags)
         return false
     }
@@ -234,8 +255,10 @@ pub func cxy_plugin_init(rawHost: ^const CxyPluginHost): bool {
         xmlStream: host.intern("_xmlStream".s),
         cxymlOutputStream: host.intern("cxymlOutputStream".s),
         cxymlRenderAttribute: host.intern("cxymlRenderAttribute".s),
-        action: host.intern("action".s),
-        setParent: host.intern("setParent".s),
+        scope: host.intern("scope".s),
+        cxymlRenderScope: host.intern("cxymlRenderScope".s),
+        cxymlDispatch: host.intern("cxymlDispatch".s),
+        cxymlInsertView: host.intern("cxymlInsertView".s),
         render: host.intern("render".s)
     }
     return host.registerParse("render".s, renderAction)
