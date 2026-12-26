@@ -119,7 +119,7 @@ pub func hasDynamicContent(doc: &const CxymlDoc): bool {
 // ============================================================================
 
 struct ParsedExpr {
-    ok: bool = false
+    ok = false
     tree: SyntaxTree = null
     rootIdx: u32 = NO_ELEMENT
 }
@@ -135,7 +135,7 @@ func parseCxyExpr(exprText: strview, loc: &const CxymlLoc, diags: DiagList): Par
     var t = parseExpressionText(String(trimmed))
     var tDiags = t.diagnostics()
     if tDiags.hasErrors() {
-        var msg = String("cxyml: invalid expression: ")
+        var msg = "cxyml: invalid expression: ".S
         var di = 0.u64
         var added = 0.u64
         while di < tDiags.size() {
@@ -171,11 +171,11 @@ class CodegenCtx {
     - _b: AstBuilder;
     - _names: CxymlNames;
     - _diags: DiagList;
-    - _isDefaultOs: bool = true;
+    - _isDefaultOs = true;
     - _osTree: SyntaxTree = null;
     - _osRootIdx: u32 = NO_ELEMENT;
-    - _varCounter: u32 = 0;
-    - _staticBuf = String("");
+    - _varCounter = 0.u32;
+    - _staticBuf = "".S;
 
     func `init`(
         doc: CxymlDoc,
@@ -302,7 +302,7 @@ class CodegenCtx {
             var closeIdx = findInterpClose(val, openIdx + 2)
             if closeIdx < 0 {
                 if _diags != null {
-                    var msg = String("cxyml: unterminated '{{ ... }}' in the value of '")
+                    var msg = "cxyml: unterminated '{{ ... }}' in the value of '".S
                     msg << attr.name.view() << "'"
                     _diags.error(&attr.valueLoc, &&msg)
                 }
@@ -317,7 +317,7 @@ class CodegenCtx {
                 trimmed.startswith("for ".s) ||
                 trimmed.startswith("else".s)) {
                 if _diags != null {
-                    var msg = String("cxyml: control directives cannot be used inside the quoted value of '")
+                    var msg = "cxyml: control directives cannot be used inside the quoted value of '".S
                     msg << attr.name.view() << "'; compute the value in an expression instead"
                     _diags.error(&attr.valueLoc, &&msg)
                 }
@@ -436,7 +436,7 @@ class CodegenCtx {
         if !_doc.nodes.[<i32>nodeIdx].children.empty() {
             var firstChild = _doc.nodes.[<i32>nodeIdx].children.[0]
             if _diags != null {
-                var msg = String("cxyml: <")
+                var msg = "cxyml: <".S
                 msg << tag.view()
                 msg << "> is a component and its children would not be rendered; pass them as a prop and write them with <@insert view={{ ... }} />"
                 _diags.error(&_doc.nodes.[<i32>firstChild].loc, &&msg)
@@ -457,7 +457,7 @@ class CodegenCtx {
 
             if !attr.hasName {
                 if _diags != null {
-                    var msg = String("cxyml: <")
+                    var msg = "cxyml: <".S
                     msg << tag.view() << "> is a component; an unnamed '{{ expr }}' attribute cannot be passed to it"
                     _diags.error(&attr.valueLoc, &&msg)
                 }
@@ -465,7 +465,7 @@ class CodegenCtx {
             }
             if !attr.hasInterp && !attr.hasValue {
                 if _diags != null {
-                    var msg = String("cxyml: <")
+                    var msg = "cxyml: <".S
                     msg << tag.view() << "> is a component; flag attribute '" << attr.name.view()
                     msg << "' has no value to pass (write " << attr.name.view() << "={{ true }})"
                     _diags.error(&attr.nameLoc, &&msg)
@@ -474,7 +474,7 @@ class CodegenCtx {
             }
             if attr.hasValue && valueHasInterp(attr.value.view()) {
                 if _diags != null {
-                    var msg = String("cxyml: <")
+                    var msg = "cxyml: <".S
                     msg << tag.view() << "> is a component; '{{ }}' inside the quoted value of '"
                     msg << attr.name.view() << "' is not expanded for components (write "
                     msg << attr.name.view() << "={{ expr }})"
@@ -488,7 +488,7 @@ class CodegenCtx {
                 if !pe.ok { return false }
                 parsedArgs.push(&&pe)
                 isExprArg.push(true)
-                strArgs.push(String(""))
+                strArgs.push("".S)
             } else {
                 parsedArgs.push(ParsedExpr{})
                 isExprArg.push(false)
@@ -683,12 +683,12 @@ class CodegenCtx {
 
     - func generateNode(nodeIdx: u32): bool {
         var kind = _doc.nodes.[<i32>nodeIdx].kind
-        switch (kind) {
-            case CxymlNodeKind.Text => {
+        switch kind {
+            .Text => {
                 appendStatic(_doc.nodes.[<i32>nodeIdx].textValue.view())
                 return true
             }
-            case CxymlNodeKind.Interp => {
+            .Interp => {
                 var pe = parseCxyExpr(
                     _doc.nodes.[<i32>nodeIdx].expr.view(),
                     &_doc.nodes.[<i32>nodeIdx].exprLoc,
@@ -699,15 +699,15 @@ class CodegenCtx {
                 emitEscapedWrite(&pe)
                 return true
             }
-            case CxymlNodeKind.Element => {
+            .Element => {
                 if _doc.nodes.[<i32>nodeIdx].isComponent {
                     return generateComponent(nodeIdx)
                 }
                 return generateBuiltin(nodeIdx)
             }
-            case CxymlNodeKind.For => return generateFor(nodeIdx)
-            case CxymlNodeKind.If => return generateIf(nodeIdx)
-            case CxymlNodeKind.Insert => return generateInsert(nodeIdx)
+            .For => return generateFor(nodeIdx)
+            .If => return generateIf(nodeIdx)
+            .Insert => return generateInsert(nodeIdx)
         }
         return false
     }
@@ -760,7 +760,7 @@ pub func generateDocument(
 // ============================================================================
 
 test "codegen: static folding, dynamic interpolation, and custom stream" {
-    var origin = CxymlLoc{file: String("test.cxy"), row: 1, col: 1}
+    var origin = CxymlLoc{file: "test.cxy".S, row: 1, col: 1}
     var interner = Interner()
 
     // Pure static folds into a single `os << "..."` without `_xmlStream`
@@ -796,7 +796,7 @@ test "codegen: static folding, dynamic interpolation, and custom stream" {
 }
 
 test "codegen: components, insert, action hooks, if/for, and unnamed attrs" {
-    var origin = CxymlLoc{file: String("test.cxy"), row: 1, col: 1}
+    var origin = CxymlLoc{file: "test.cxy".S, row: 1, col: 1}
     var interner = Interner()
     var diags = DiagList()
 
@@ -831,7 +831,7 @@ test "codegen: components, insert, action hooks, if/for, and unnamed attrs" {
 }
 
 test "codegen: diagnostics for event handlers, component errors, and invalid expressions" {
-    var origin = CxymlLoc{file: String("test.cxy"), row: 1, col: 1}
+    var origin = CxymlLoc{file: "test.cxy".S, row: 1, col: 1}
     var interner = Interner()
 
     // Dynamic onclick rejected

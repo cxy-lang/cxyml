@@ -71,8 +71,8 @@ class CxymlParser {
     - _lexer: CxymlLexer;
     - _doc: CxymlDoc;
     - _diags: DiagList;
-    - _preserveWs: u32 = 0;
-    - _failed: bool = false;
+    - _preserveWs = 0.u32;
+    - _failed = false;
 
     func `init`(lexer: CxymlLexer, doc: CxymlDoc, diags: DiagList) {
         _lexer = lexer
@@ -117,23 +117,23 @@ class CxymlParser {
         check(TokenKind.Open) && _lexer.peekRawChar() == '/'
 
     - func atDirective(): bool {
-        switch (peek().kind) {
-            case TokenKind.CtrlFor, TokenKind.CtrlEndFor,
-                 TokenKind.CtrlIf, TokenKind.CtrlElseIf,
-                 TokenKind.CtrlElse, TokenKind.CtrlEndIf => return true
+        switch peek().kind {
+            .CtrlFor, .CtrlEndFor,
+                 .CtrlIf, .CtrlElseIf,
+                 .CtrlElse, .CtrlEndIf => return true
             ... => return false
         }
         return false
     }
 
     - func shouldStop(sk: StopKind): bool {
-        switch (sk) {
-            case StopKind.EndFor => return check(TokenKind.CtrlEndFor)
-            case StopKind.IfBranch =>
+        switch sk {
+            .EndFor => return check(TokenKind.CtrlEndFor)
+            .IfBranch =>
                 return check(TokenKind.CtrlElseIf) ||
                        check(TokenKind.CtrlElse) ||
                        check(TokenKind.CtrlEndIf)
-            case StopKind.EndIf => return check(TokenKind.CtrlEndIf)
+            .EndIf => return check(TokenKind.CtrlEndIf)
         }
         return false
     }
@@ -181,7 +181,7 @@ class CxymlParser {
             attr.hasInterp = true
             attr.valueLoc = CxymlLoc.clone(&valTok.loc)
         } else {
-            var msg = String("cxyml: expected a quoted string or '{{ expr }}' as the value of '")
+            var msg = "cxyml: expected a quoted string or '{{ expr }}' as the value of '".S
             msg << attrName << "'"
             return fail(&valTok.loc, &&msg)
         }
@@ -207,7 +207,7 @@ class CxymlParser {
         if _failed { return NO_NODE }
 
         var hasView = false
-        var viewExpr = String("")
+        var viewExpr = "".S
         var viewExprLoc = CxymlLoc.clone(&openTok.loc)
 
         var ai = 0.u64
@@ -307,7 +307,7 @@ class CxymlParser {
                 hasActionId: hasAction,
                 selfClosing: true,
                 isComponent: isComp,
-                attrs: &&attrs
+                &&attrs
             }
             return <i32>_doc.addNode(&&node)
         }
@@ -339,7 +339,7 @@ class CxymlParser {
                 hasActionId: hasAction,
                 selfClosing: true,
                 isComponent: false,
-                attrs: &&attrs
+                &&attrs
             }
             return <i32>_doc.addNode(&&node)
         }
@@ -405,8 +405,8 @@ class CxymlParser {
             hasActionId: hasAction,
             selfClosing: false,
             isComponent: isComp,
-            attrs: &&attrs,
-            children: &&children
+            &&attrs,
+            &&children
         }
         return <i32>_doc.addNode(&&node)
     }
@@ -435,7 +435,7 @@ class CxymlParser {
         var normalised = normaliseText(raw, trimLeading, trimTrailing)
         if normalised.empty() {
             if nextIsInterp || (hasPrev && inlineSpace) {
-                normalised = String(" ")
+                normalised = " ".S
             } else {
                 return NO_NODE
             }
@@ -479,7 +479,7 @@ class CxymlParser {
 
         var found = atClosingTag() ? "a closing tag".s : tokenName(peek().kind)
         var endName = tokenName(endKind)
-        var msg = String("cxyml: ")
+        var msg = "cxyml: ".S
         msg << directive << " is not closed: expected " << endName << " before " << found
         fail(openLoc, &&msg)
         return false
@@ -518,7 +518,7 @@ class CxymlParser {
         var effOpenLoc = hasOpenLoc ? CxymlLoc.clone(openLoc) : CxymlLoc.clone(&tok.loc)
 
         var hasCond = false
-        var cond = String("")
+        var cond = "".S
         var condLoc = CxymlLoc.clone(&tok.loc)
 
         if tok.kind == TokenKind.CtrlIf || tok.kind == TokenKind.CtrlElseIf {
@@ -560,10 +560,10 @@ class CxymlParser {
 
     - func parseNode(hasPrev: bool): i32 {
         var p = peek()
-        switch (p.kind) {
-            case TokenKind.Open => return parseElement()
-            case TokenKind.Text => return parseTextNode(hasPrev)
-            case TokenKind.Doctype => {
+        switch p.kind {
+            .Open => return parseElement()
+            .Text => return parseTextNode(hasPrev)
+            .Doctype => {
                 var tok = next()
                 var node = CxymlNode{
                     kind: CxymlNodeKind.Text,
@@ -572,33 +572,33 @@ class CxymlParser {
                 }
                 return <i32>_doc.addNode(&&node)
             }
-            case TokenKind.InterpExpr => return parseInterpNode()
-            case TokenKind.Comment => {
+            .InterpExpr => return parseInterpNode()
+            .Comment => {
                 next()
                 return NO_NODE
             }
-            case TokenKind.CtrlFor => return parseForDirective()
-            case TokenKind.CtrlIf => {
+            .CtrlFor => return parseForDirective()
+            .CtrlIf => {
                 var dummy = CxymlLoc{}
                 return parseIfBranchDirective(false, &dummy)
             }
-            case TokenKind.CtrlElseIf, TokenKind.CtrlElse,
-                 TokenKind.CtrlEndIf, TokenKind.CtrlEndFor => {
+            .CtrlElseIf, .CtrlElse,
+                 .CtrlEndIf, .CtrlEndFor => {
                 next()
                 var tname = tokenName(p.kind)
-                var msg = String("cxyml: ")
+                var msg = "cxyml: ".S
                 msg << tname << " without a matching opening directive"
                 return fail(&p.loc, &&msg)
             }
-            case TokenKind.Eof => return NO_NODE
-            case TokenKind.Error => {
+            .Eof => return NO_NODE
+            .Error => {
                 _failed = true
                 return NO_NODE
             }
             ... => {
                 next()
                 var tname = tokenName(p.kind)
-                var msg = String("cxyml: unexpected ")
+                var msg = "cxyml: unexpected ".S
                 msg << tname << " in content"
                 return fail(&p.loc, &&msg)
             }
@@ -634,7 +634,7 @@ pub func parseMarkup(src: strview, origin: &const CxymlLoc, diags: DiagList): Cx
 // ============================================================================
 
 test "parser: empty, whitespace, void tags, components, action hooks, and insert" {
-    var origin = CxymlLoc{file: String("test.cxy"), row: 1, col: 1}
+    var origin = CxymlLoc{file: "test.cxy".S, row: 1, col: 1}
     var diags = DiagList()
 
     var emptyDoc = parseMarkup("   \n\t  ".s, &origin, diags)
@@ -661,7 +661,7 @@ test "parser: empty, whitespace, void tags, components, action hooks, and insert
 }
 
 test "parser: whitespace folding, pre, script, if/else-if/else, and for" {
-    var origin = CxymlLoc{file: String("test.cxy"), row: 1, col: 1}
+    var origin = CxymlLoc{file: "test.cxy".S, row: 1, col: 1}
     var diags = DiagList()
 
     // Inline space before directive is preserved
@@ -698,7 +698,7 @@ test "parser: whitespace folding, pre, script, if/else-if/else, and for" {
 }
 
 test "parser: error cases" {
-    var origin = CxymlLoc{file: String("test.cxy"), row: 1, col: 1}
+    var origin = CxymlLoc{file: "test.cxy".S, row: 1, col: 1}
 
     // Mismatched closing tag
     var e1 = DiagList()

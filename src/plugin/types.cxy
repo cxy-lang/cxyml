@@ -6,7 +6,7 @@ module cxyml_types
 
 import { Vector } from "stdlib/vector.cxy"
 
-pub const NO_NODE: i32 = -1
+pub const NO_NODE = -1
 
 // ============================================================================
 // ASCII-only character classification (locale-independent, UTF-8 safe)
@@ -14,22 +14,22 @@ pub const NO_NODE: i32 = -1
 
 @inline
 pub func isAsciiSpace(c: char): bool =>
-    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'
+    c in (' ', '\t', '\n', '\r', '\f', '\v')
 
 @inline
 pub func isAsciiAlpha(c: char): bool =>
-    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+    (c in 'a'..='z') || (c in 'A'..='Z')
 
 @inline
-pub func isAsciiDigit(c: char): bool => c >= '0' && c <= '9'
+pub func isAsciiDigit(c: char): bool => c in '0'..='9'
 
 @inline
 pub func isAsciiAlnum(c: char): bool => isAsciiAlpha(c) || isAsciiDigit(c)
 
 @inline
 pub func isAsciiCaseEqual(a: char, b: char): bool {
-    var la = (a >= 'A' && a <= 'Z') ? <char>(<u8>a + 32) : a
-    var lb = (b >= 'A' && b <= 'Z') ? <char>(<u8>b + 32) : b
+    var la = (a in 'A'..='Z') ? <char>(<u8>a + 32) : a
+    var lb = (b in 'A'..='Z') ? <char>(<u8>b + 32) : b
     return la == lb
 }
 
@@ -47,10 +47,7 @@ pub func isIdentContinue(c: char): bool =>
 // ============================================================================
 
 pub func isVoidTag(tag: strview): bool =>
-    tag == "area".s || tag == "base".s || tag == "br".s || tag == "col".s ||
-    tag == "embed".s || tag == "hr".s || tag == "img".s || tag == "input".s ||
-    tag == "link".s || tag == "meta".s || tag == "param".s || tag == "source".s ||
-    tag == "track".s || tag == "wbr".s
+    tag in ("area".s, "base".s, "br".s, "col".s, "embed".s, "hr".s, "img".s, "input".s, "link".s, "meta".s, "param".s, "source".s, "track".s, "wbr".s)
 
 pub func isRawTextTag(tag: strview): bool =>
     tag == "script".s || tag == "style".s
@@ -70,12 +67,12 @@ pub func isEventHandlerAttr(name: strview): bool {
 // ============================================================================
 
 pub struct CxymlLoc {
-    file: String = String("")
-    row: u32 = 1
-    col: u32 = 1
-    endRow: u32 = 1
-    endCol: u32 = 1
-    isExternal: bool = false
+    file = "".S
+    row = 1.u32
+    col = 1.u32
+    endRow = 1.u32
+    endCol = 1.u32
+    isExternal = false
 
     @static func clone(loc: &const CxymlLoc): CxymlLoc => CxymlLoc{
         file: String(loc.file.view()),
@@ -88,8 +85,8 @@ pub struct CxymlLoc {
 }
 
 pub struct CxymlDiag {
-    loc: CxymlLoc = CxymlLoc{}
-    message: String = String("")
+    loc = CxymlLoc{}
+    message = "".S
 }
 
 pub class DiagList {
@@ -155,39 +152,39 @@ pub enum TokenKind : u8 {
 }
 
 pub func tokenName(kind: TokenKind): strview {
-    switch (kind) {
-        case TokenKind.Eof => return "the end of the markup".s
-        case TokenKind.Open => return "'<'".s
-        case TokenKind.Close => return "'>'".s
-        case TokenKind.Slash => return "'/'".s
-        case TokenKind.Bang => return "'!'".s
-        case TokenKind.Equals => return "'='".s
-        case TokenKind.Ident => return "a tag or attribute name".s
-        case TokenKind.String => return "a quoted string".s
-        case TokenKind.Text => return "text".s
-        case TokenKind.RawText => return "raw text".s
-        case TokenKind.InterpOpen => return "'{{'".s
-        case TokenKind.InterpExpr => return "'{{ expr }}'".s
-        case TokenKind.InterpClose => return "'}}'".s
-        case TokenKind.Comment => return "a comment".s
-        case TokenKind.Doctype => return "'<!DOCTYPE>'".s
-        case TokenKind.In => return "'in'".s
-        case TokenKind.CtrlFor => return "'{{ for }}'".s
-        case TokenKind.CtrlEndFor => return "'{{ /for }}'".s
-        case TokenKind.CtrlIf => return "'{{ if }}'".s
-        case TokenKind.CtrlElseIf => return "'{{ else if }}'".s
-        case TokenKind.CtrlElse => return "'{{ else }}'".s
-        case TokenKind.CtrlEndIf => return "'{{ /if }}'".s
-        case TokenKind.Error => return "an invalid token".s
+    switch kind {
+        .Eof => return "the end of the markup".s
+        .Open => return "'<'".s
+        .Close => return "'>'".s
+        .Slash => return "'/'".s
+        .Bang => return "'!'".s
+        .Equals => return "'='".s
+        .Ident => return "a tag or attribute name".s
+        .String => return "a quoted string".s
+        .Text => return "text".s
+        .RawText => return "raw text".s
+        .InterpOpen => return "'{{'".s
+        .InterpExpr => return "'{{ expr }}'".s
+        .InterpClose => return "'}}'".s
+        .Comment => return "a comment".s
+        .Doctype => return "'<!DOCTYPE>'".s
+        .In => return "'in'".s
+        .CtrlFor => return "'{{ for }}'".s
+        .CtrlEndFor => return "'{{ /for }}'".s
+        .CtrlIf => return "'{{ if }}'".s
+        .CtrlElseIf => return "'{{ else if }}'".s
+        .CtrlElse => return "'{{ else }}'".s
+        .CtrlEndIf => return "'{{ /if }}'".s
+        .Error => return "an invalid token".s
     }
     return "an unknown token".s
 }
 
 pub struct CxymlToken {
-    kind: TokenKind = TokenKind.Eof
-    start: u64 = 0
-    len: u64 = 0
-    loc: CxymlLoc = CxymlLoc{}
+    kind = TokenKind.Eof
+    start = 0.u64
+    len = 0.u64
+    loc = CxymlLoc{}
 
     const func text(src: strview): strview =>
         len == 0 ? "".s : src.substr(start, <i64>len)
@@ -207,39 +204,39 @@ pub enum CxymlNodeKind : u8 {
 }
 
 pub struct CxymlAttr {
-    name: String = String("")
-    hasName: bool = false
-    nameLoc: CxymlLoc = CxymlLoc{}
-    value: String = String("")
-    hasValue: bool = false
-    interpExpr: String = String("")
-    hasInterp: bool = false
-    valueLoc: CxymlLoc = CxymlLoc{}
+    name = "".S
+    hasName = false
+    nameLoc = CxymlLoc{}
+    value = "".S
+    hasValue = false
+    interpExpr = "".S
+    hasInterp = false
+    valueLoc = CxymlLoc{}
 }
 
 pub struct CxymlNode {
-    kind: CxymlNodeKind = CxymlNodeKind.Text
-    loc: CxymlLoc = CxymlLoc{}
+    kind = CxymlNodeKind.Text
+    loc = CxymlLoc{}
 
     // Element fields
-    tag: String = String("")
-    actionId: String = String("")
-    hasActionId: bool = false
-    selfClosing: bool = false
-    isComponent: bool = false
+    tag = "".S
+    actionId = "".S
+    hasActionId = false
+    selfClosing = false
+    isComponent = false
     attrs = Vector[u32]()
     children = Vector[u32]()
 
     // Text / Interp / For / If / Insert text payloads
-    textValue: String = String("")
-    expr: String = String("")
-    exprLoc: CxymlLoc = CxymlLoc{}
+    textValue = "".S
+    expr = "".S
+    exprLoc = CxymlLoc{}
 
     // For fields
-    iterVar: String = String("")
+    iterVar = "".S
 
     // If fields (hasCondition == false -> bare else branch)
-    hasCondition: bool = false
+    hasCondition = false
     elseNode: i32 = NO_NODE
 }
 

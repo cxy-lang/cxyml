@@ -12,14 +12,14 @@ import {
 } from "./types.cxy"
 
 pub class CxymlLexer {
-    - _src: strview = "".s;
-    - _pos: u64 = 0;
-    - _origin: CxymlLoc = CxymlLoc{};
-    - _row: u32 = 1;
-    - _col: u32 = 1;
-    mode: LexMode = LexMode.Content;
-    - _ahead: CxymlToken = CxymlToken{};
-    - _hasPeek: bool = false;
+    - _src = "".s;
+    - _pos = 0.u64;
+    - _origin = CxymlLoc{};
+    - _row = 1.u32;
+    - _col = 1.u32;
+    mode = LexMode.Content;
+    - _ahead = CxymlToken{};
+    - _hasPeek = false;
     - _diags: DiagList = null;
 
     func `init`(src: strview, origin: &const CxymlLoc, diags: DiagList) {
@@ -71,7 +71,7 @@ pub class CxymlLexer {
     }
 
     - func makeTok(kind: TokenKind, start: u64, len: u64, loc: CxymlLoc): CxymlToken =>
-        CxymlToken{kind: kind, start: start, len: len, loc: &&loc}
+        CxymlToken{kind, start, len, &&loc}
 
     - func errorTok(msg: strview): CxymlToken {
         var loc = currentLoc()
@@ -388,7 +388,7 @@ pub class CxymlLexer {
             }
             mode = LexMode.Tag
             if _diags != null {
-                var msg = String("cxyml: ")
+                var msg = "cxyml: ".S
                 msg << tokenName(tok.kind)
                 msg << " cannot be used inside a tag; for a conditional attribute write {{ when(cond, \"name\") }}"
                 _diags.error(&loc, &&msg)
@@ -396,8 +396,8 @@ pub class CxymlLexer {
             return makeTok(TokenKind.Error, _pos, 0, &&loc)
         }
 
-        switch (mode) {
-            case LexMode.Content => {
+        switch mode {
+            .Content => {
                 if c == '<' {
                     var loc = currentLoc()
                     var openStart = _pos
@@ -421,7 +421,7 @@ pub class CxymlLexer {
                 return lexText()
             }
 
-            case LexMode.Tag => {
+            .Tag => {
                 if c == '>' {
                     var loc = currentLoc()
                     var start = _pos
@@ -453,7 +453,7 @@ pub class CxymlLexer {
                 return errorTok("cxyml: unexpected character inside tag".s)
             }
 
-            case LexMode.ForVar => {
+            .ForVar => {
                 if !isIdentStart(c) {
                     return errorTok("cxyml: expected loop variable name after 'for'".s)
                 }
@@ -462,7 +462,7 @@ pub class CxymlLexer {
                 return id
             }
 
-            case LexMode.ForIn => {
+            .ForIn => {
                 if !matchKeyword("in".s) {
                     return errorTok("cxyml: expected 'in' after loop variable".s)
                 }
@@ -475,7 +475,7 @@ pub class CxymlLexer {
                 return makeTok(TokenKind.In, start, 2, &&loc)
             }
 
-            case LexMode.ForExpr => {
+            .ForExpr => {
                 var loc = currentLoc()
                 var start = _pos
                 var tok = captureUntilClose(TokenKind.InterpExpr, start, &&loc)
@@ -564,7 +564,7 @@ pub class CxymlLexer {
 // ============================================================================
 
 test "lexer: empty, tags, attributes, and text" {
-    var origin = CxymlLoc{file: String("test.cxy"), row: 1, col: 1}
+    var origin = CxymlLoc{file: "test.cxy".S, row: 1, col: 1}
     var diags = DiagList()
 
     var l0 = CxymlLexer("".s, &origin, diags)
@@ -590,7 +590,7 @@ test "lexer: empty, tags, attributes, and text" {
 }
 
 test "lexer: interpolations, nested braces, string quotes, and control directives" {
-    var origin = CxymlLoc{file: String("test.cxy"), row: 1, col: 1}
+    var origin = CxymlLoc{file: "test.cxy".S, row: 1, col: 1}
     var diags = DiagList()
 
     // Braces inside string literal inside {{ ... }}
@@ -634,7 +634,7 @@ test "lexer: interpolations, nested braces, string quotes, and control directive
 }
 
 test "lexer: comments, doctype, raw text, and directive-in-tag error" {
-    var origin = CxymlLoc{file: String("test.cxy"), row: 1, col: 1}
+    var origin = CxymlLoc{file: "test.cxy".S, row: 1, col: 1}
     var diags = DiagList()
 
     var s1 = "<!DOCTYPE html><!-- ignore -->".s

@@ -54,8 +54,7 @@ pub func isAttributeNameChar(b: u8): bool {
         return false
     }
     // "  '  <  >  /  =  &  `
-    return b != 0x22 && b != 0x27 && b != 0x3c && b != 0x3e &&
-           b != 0x2f && b != 0x3d && b != 0x26 && b != 0x60
+    return b !in (0x22, 0x27, 0x3c, 0x3e, 0x2f, 0x3d, 0x26, 0x60)
 }
 
 /// Writes `name` to `os` as an attribute name, dropping every byte that `isAttributeNameChar` refuses.
@@ -77,7 +76,7 @@ func schemeIs(url: strview, n: u64, scheme: strview): bool {
     }
     for i in 0..n {
         var b = url.[i] as u8
-        if b >= 0x41 && b <= 0x5a {
+        if b in 0x41..=0x5a {
             b = b + 0x20
         }
         if b != (scheme.[i] as u8) {
@@ -95,7 +94,7 @@ pub func isSafeUrl(url: strview): bool {
     const size = url.size()
     for i in 0..size {
         const b = url.[i] as u8
-        if b == 0x2f || b == 0x3f || b == 0x23 {
+        if b in (0x2f, 0x3f, 0x23) {
             // '/', '?' or '#' before any ':' — no scheme
             return true
         }
@@ -111,15 +110,12 @@ pub func isSafeUrl(url: strview): bool {
 /// True when attribute `name` holds a URL that a browser may load or run: `href`, `src`, `action`, `formaction`,
 /// `poster`, `cite` or `xlink:href`. ViewBase drops such an attribute when `isSafeUrl` refuses its value.
 pub func isUrlAttribute(name: strview): bool {
-    return name == "href" || name == "src" || name == "action" || name == "formaction" ||
-           name == "poster" || name == "cite" || name == "xlink:href"
+    return name in ("href", "src", "action", "formaction", "poster", "cite", "xlink:href")
 }
 
 /// True when `tag` is an HTML void element (`br`, `img`, `input`, `meta`, ...): it has no closing tag and no children.
 pub func isVoidTag(tag: strview): bool {
-    return tag == "area" || tag == "base" || tag == "br" || tag == "col" || tag == "embed" ||
-           tag == "hr" || tag == "img" || tag == "input" || tag == "link" || tag == "meta" ||
-           tag == "param" || tag == "source" || tag == "track" || tag == "wbr"
+    return tag in ("area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr")
 }
 
 @scoped
@@ -168,7 +164,7 @@ pub func when[T](cond: bool, value: T): T? {
 @scoped
 pub class CxymlOutputStream : OutputStream {
     - _os: &OutputStream
-    - _names: u8 = 0
+    - _names = 0.u8
 
     /// Wraps `os`, which must outlive this stream. Starts in text mode.
     func `init`(os: &OutputStream) {
@@ -195,20 +191,20 @@ pub class CxymlOutputStream : OutputStream {
     /// Writes the bytes of an attribute name: valid name bytes pass, whitespace becomes one space in list mode,
     /// anything else is dropped. Returns `size` (all input is consumed).
     func appendName(p: ^const char, size: u64): u64 {
-        var start: u64 = 0
+        var start = 0.u64
         for i in 0..size {
             const b = p.[i] as u8
             if !isAttributeNameChar(b) {
-                if (i > start) {
+                if i > start {
                     _os.append((p + start) !: ^const void, i - start)
                 }
-                if _names == 2 && (b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0d || b == 0x0c) {
+                if _names == 2 && (b in (0x20, 0x09, 0x0a, 0x0d, 0x0c)) {
                     _os.append(" " !: ^const void, 1)
                 }
                 start = i + 1
             }
         }
-        if (start < size) {
+        if start < size {
             _os.append((p + start) !: ^const void, size - start)
         }
         return size
@@ -226,23 +222,23 @@ pub class CxymlOutputStream : OutputStream {
             return appendName(p, size)
         }
 
-        var start: u64 = 0
+        var start = 0.u64
 
         for i in 0..size {
             var esc: string = null
-            var escLen: u64 = 0
+            var escLen = 0.u64
 
-            switch (p.[i]) {
-                case '&' as char  => { esc = "&amp;";  escLen = 5 }
-                case '<' as char  => { esc = "&lt;";   escLen = 4 }
-                case '>' as char  => { esc = "&gt;";   escLen = 4 }
-                case '"' as char  => { esc = "&quot;"; escLen = 6 }
-                case '\'' as char => { esc = "&#39;";  escLen = 5 }
+            switch p.[i] {
+                '&' as char  => { esc = "&amp;";  escLen = 5 }
+                '<' as char  => { esc = "&lt;";   escLen = 4 }
+                '>' as char  => { esc = "&gt;";   escLen = 4 }
+                '"' as char  => { esc = "&quot;"; escLen = 6 }
+                '\'' as char => { esc = "&#39;";  escLen = 5 }
                 ... => {}
             }
 
-            if (esc != null) {
-                if (i > start) {
+            if esc != null {
+                if i > start {
                     _os.append((p + start) !: ^const void, i - start)
                 }
                 _os.append(esc !: ^const void, escLen)
@@ -250,7 +246,7 @@ pub class CxymlOutputStream : OutputStream {
             }
         }
 
-        if (start < size) {
+        if start < size {
             _os.append((p + start) !: ^const void, size - start)
         }
 
@@ -293,7 +289,7 @@ pub func renderAttribute[T](os: &OutputStream, xmlStream: &CxymlOutputStream, va
     }
     else #if (has_member!(#T, "name", #const func(_: &OutputStream) -> void) &&
               has_member!(#T, "value", #const func(_: &OutputStream) -> void)) {
-        #if (has_member!(#T, "op__truthy", #const func() -> bool)) {
+        #if has_member!(#T, "op__truthy", #const func() -> bool) {
             if !val {
                 return
             }
@@ -333,7 +329,7 @@ pub func renderAttribute[T](os: &OutputStream, xmlStream: &CxymlOutputStream, va
         }
     }
     else #if T.isStruct {
-        #if (has_member!(#T, "op__truthy", #const func() -> bool)) {
+        #if has_member!(#T, "op__truthy", #const func() -> bool) {
             if val {
                 os << " " << val
             }
@@ -344,7 +340,7 @@ pub func renderAttribute[T](os: &OutputStream, xmlStream: &CxymlOutputStream, va
     }
     else #if T.isClass {
         if val != null {
-            #if (has_member!(#T, "op__truthy", #const func() -> bool)) {
+            #if has_member!(#T, "op__truthy", #const func() -> bool) {
                 if val {
                     os << " " << val
                 }
@@ -426,7 +422,7 @@ pub class ViewBase {
 
     /// Sets attribute `key` to `value`, replacing an earlier value. Creates the map on first use.
     func setAttribute(key: String, value: String): void {
-        if (_attributes == null) {
+        if _attributes == null {
             _attributes = AttributeMap()
         }
         _attributes.insert(&&key, &&value)
@@ -442,7 +438,7 @@ pub class ViewBase {
 
     /// Removes attribute `key`; does nothing when it is not set.
     func removeAttribute(key: String) {
-        if (_attributes == null) {
+        if _attributes == null {
             return
         }
         _attributes.remove(key)
@@ -450,7 +446,7 @@ pub class ViewBase {
 
     /// Removes every attribute.
     func clearAttributes(): void {
-        if (_attributes != null) {
+        if _attributes != null {
             _attributes.clear()
         }
     }
@@ -459,10 +455,10 @@ pub class ViewBase {
     /// Keys are filtered to valid name characters (`writeAttributeName`) and values HTML-escaped; a URL attribute
     /// (`isUrlAttribute`) whose value `isSafeUrl` refuses is left out. A null value writes `key=""`.
     func renderAttributes(os: &OutputStream): void {
-        if (_attributes == null) {
+        if _attributes == null {
             return
         }
-        for (key, value: _attributes) {
+        for key, value: _attributes {
             var name = key.s()
             if value != null && isUrlAttribute(name) && !isSafeUrl(value.s()) {
                 continue
@@ -486,8 +482,7 @@ pub class ViewBase {
 
     /// A copy of the `class` attribute, or null when it is not set.
     const func getClass(): String {
-        var result = getAttribute("class".S)
-        if (result) {
+        if var result = getAttribute("class".S) {
             return @copy *result
         }
         return null
@@ -496,7 +491,7 @@ pub class ViewBase {
     /// Appends `className` to the `class` attribute, separated by a space; sets it when there is none.
     func addClass(className: String): void {
         var current = getClass()
-        if (current == null) {
+        if current == null {
             setClass(&&className)
         } else {
             var newClass = f"{current} {className}"
@@ -511,8 +506,7 @@ pub class ViewBase {
 
     /// A copy of the `id` attribute, or null when it is not set.
     const func getId(): String {
-        var id = getAttribute("id".S)
-        if id {
+        if var id = getAttribute("id".S) {
             // id is an option to a reference so we need to copy it
             return @copy *id
         }
@@ -547,7 +541,7 @@ pub class View: ViewBase {
 
     /// Appends `child` and makes this view its parent.
     func addChild(child: This): void {
-        if (_children == null) {
+        if _children == null {
             _children = Vector[ViewBase]()
         }
         child._parent = Weak[ViewBase](this)
@@ -557,7 +551,7 @@ pub class View: ViewBase {
 
     /// Removes the child at `index` and clears its parent. Returns false when `index` is out of range.
     func removeChild(index: u64): bool {
-        if (_children == null || index >= _children.size()) {
+        if _children == null || index >= _children.size() {
             return false
         }
         _children.[index as i32]._parent = Weak[ViewBase]()
@@ -568,8 +562,8 @@ pub class View: ViewBase {
 
     /// Removes every child and clears their parents.
     func clearChildren(): void {
-        if (_children != null) {
-            for (child: _children) {
+        if _children != null {
+            for child: _children {
                 child.0._parent = Weak[ViewBase]()
                 child.0._rootParent = Weak[ViewBase]()
             }
@@ -582,7 +576,7 @@ pub class View: ViewBase {
     @override
     virtual func render(os: &OutputStream): void {
         if _tag == null || _tag.empty() {
-            if (_children != null) {
+            if _children != null {
                 for child: _children {
                     child.0.render(os)
                 }
@@ -599,7 +593,7 @@ pub class View: ViewBase {
         }
 
         os << ">"
-        if (_children != null) {
+        if _children != null {
             for child: _children {
                 child.0.render(os)
             }
@@ -990,8 +984,8 @@ test "setParent clears the cached root" {
     rootB.setId("b".S)
     child.setParent(&rootA)
     var first = child.rootParent()
-    ok!(!!first && (*first).getId() == "a".S)
+    ok!(first && (*first).getId() == "a".S)
     child.setParent(&rootB)
     var second = child.rootParent()
-    ok!(!!second && (*second).getId() == "b".S)
+    ok!(second && (*second).getId() == "b".S)
 }

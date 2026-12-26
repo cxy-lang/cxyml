@@ -5,7 +5,7 @@ import { View, ViewBase, htmlEscape } from "./view.cxy"
 /// A text node: renders its content HTML-escaped, with no tag around it.
 pub class Text: View {
     @static
-    - EMPTY_STRING = String("");
+    - EMPTY_STRING = "".S;
     - _content: String = null;
 
     /// A text node holding `content`: a String (taken over), another string type, a number or a bool
@@ -26,7 +26,7 @@ pub class Text: View {
     /// Writes the content to `os`, HTML-escaped; nothing when it is null.
     @override
     func render(os: &OutputStream): void {
-        if (_content != null) {
+        if _content != null {
             htmlEscape(os, _content)
         }
     }
@@ -50,7 +50,7 @@ pub class Button: View {
     /// A button showing `text` (escaped), or an empty button when `text` is null.
     func `init`(text: String = null) {
         _tag = "button".S
-        if (text != null) {
+        if text != null {
             addChild(Text(&&text))
         }
     }
@@ -70,7 +70,7 @@ pub class Label: View {
     /// A label showing `text` (escaped), or an empty label when `text` is null.
     func `init`(text: String = null) {
         _tag = "label".S
-        if (text != null) {
+        if text != null {
             addChild(Text(&&text))
         }
     }
@@ -81,7 +81,7 @@ pub class Span: View {
     /// A span showing `text` (escaped), or an empty span when `text` is null.
     func `init`(text: String = null) {
         _tag = "span".S
-        if (text != null) {
+        if text != null {
             addChild(Text(&&text))
         }
     }
@@ -92,7 +92,7 @@ pub class P: View {
     /// A paragraph showing `text` (escaped), or an empty paragraph when `text` is null.
     func `init`(text: String = null) {
         _tag = "p".S
-        if (text != null) {
+        if text != null {
             addChild(Text(&&text))
         }
     }
@@ -103,7 +103,7 @@ pub class H1: View {
     /// A heading showing `text` (escaped), or an empty heading when `text` is null.
     func `init`(text: String = null) {
         _tag = "h1".S
-        if (text != null) {
+        if text != null {
             addChild(Text(&&text))
         }
     }
@@ -114,7 +114,7 @@ pub class H2: View {
     /// A heading showing `text` (escaped), or an empty heading when `text` is null.
     func `init`(text: String = null) {
         _tag = "h2".S
-        if (text != null) {
+        if text != null {
             addChild(Text(&&text))
         }
     }
@@ -125,7 +125,7 @@ pub class H3: View {
     /// A heading showing `text` (escaped), or an empty heading when `text` is null.
     func `init`(text: String = null) {
         _tag = "h3".S
-        if (text != null) {
+        if text != null {
             addChild(Text(&&text))
         }
     }
@@ -137,10 +137,10 @@ pub class A: View {
     /// A link to `href` showing `text` (escaped); either may be null.
     func `init`(href: String = null, text: String = null) {
         _tag = "a".S
-        if (href != null) {
+        if href != null {
             setAttribute("href".S, &&href)
         }
-        if (text != null) {
+        if text != null {
             addChild(Text(&&text))
         }
     }
@@ -151,10 +151,10 @@ pub class Img: View {
     /// An image of `src` with alternative text `alt`; either may be null.
     func `init`(src: String = null, alt: String = null) {
         _tag = "img".S
-        if (src != null) {
+        if src != null {
             setAttribute("src".S, &&src)
         }
-        if (alt != null) {
+        if alt != null {
             setAttribute("alt".S, &&alt)
         }
     }

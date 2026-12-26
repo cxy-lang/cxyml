@@ -11,7 +11,7 @@ class ChildComponent: View {
     @override
     func render(os: &OutputStream): void {
         var p = this.parent()
-        if (p) {
+        if p {
             cxyml::render("<em>{{ _msg }} (reparented to container!)</em>")
         } else {
             cxyml::render("<em>{{ _msg }}</em>")

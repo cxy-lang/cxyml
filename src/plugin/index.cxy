@@ -23,11 +23,11 @@ import { parseMarkup } from "./parser.cxy"
 import { CxymlNames, generateDocument } from "./codegen.cxy"
 
 struct CachedFile {
-    mtime: i64 = -1
+    mtime = -1.i64
     doc: CxymlDoc = null
 }
 
-var S_NAMES: CxymlNames = CxymlNames{}
+var S_NAMES = CxymlNames{}
 var FILE_CACHE: HashMap[String, CachedFile] = null
 
 // ============================================================================
@@ -43,7 +43,7 @@ func isFilePath(markup: strview): bool {
     var i = 0.u64
     while i < markup.size() {
         var c = markup.[i]
-        if c == '<' || c == '{' || c == '\n' || c == '\r' {
+        if c in ('<', '{', '\n', '\r') {
             return false
         }
         i += 1
@@ -78,7 +78,7 @@ func fileMtimeSec(path: strview): i64 {
     if osStat(owned.str(), ptrof st) != 0 {
         return -1
     }
-    #if (defined MACOS) {
+    #if defined MACOS {
         return <i64>st.st_mtimespec.tv_sec
     } else {
         return <i64>st.st_mtim.tv_sec
@@ -98,8 +98,8 @@ func loadCachedFile(
     var mtime = fileMtimeSec(path)
     var key = String(path)
     var hit = FILE_CACHE.get(key)
-    if hit && (*hit).mtime == mtime && mtime >= 0 {
-        return @copy (*hit).doc
+    if hit && hit&.mtime == mtime && mtime >= 0 {
+        return @copy hit&.doc
     }
 
     var ownedPath = String(path)
@@ -119,7 +119,7 @@ func loadCachedFile(
     }
     var doc = parseMarkup(src.view(), &origin, diags)
     if !diags.hasErrors() {
-        FILE_CACHE.insert(String(path), CachedFile{mtime: mtime, doc: @copy doc})
+        FILE_CACHE.insert(String(path), CachedFile{mtime, doc: @copy doc})
     }
     return doc
 }
@@ -151,7 +151,7 @@ func renderAction(rawCtx: ^const CxyPluginActionCtx, userData: ^void): bool {
     }
     if argc > 2 {
         var extra = ctx.arg(2)
-        var sp = extra ? (*extra).span() : ctx.callSiteSpan()
+        var sp = extra ? extra&.span() : ctx.callSiteSpan()
         ctx.errorAt(sp, "cxyml::render: too many arguments — expected (\"markup\") or (stream, \"markup\")".s)
         return false
     }
