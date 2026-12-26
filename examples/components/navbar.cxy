@@ -1,7 +1,7 @@
 module navbar
 
 import plugin "cxyml" as cxyml
-import { View } from "../../src/view.cxy"
+import { View, RenderScope } from "../../src/view.cxy"
 
 // A top navigation bar with a brand name and a fixed set of links.
 //
@@ -25,7 +25,7 @@ pub class Navbar: View {
     }
 
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("""
             <nav class="navbar">
                 <div class="navbar-brand">{{ _brand }}</div>

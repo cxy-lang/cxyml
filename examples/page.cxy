@@ -1,5 +1,5 @@
 import plugin "cxyml" as cxyml
-import { View } from "../src/view.cxy"
+import { View, RenderScope } from "../src/view.cxy"
 import { Navbar } from "./components/navbar.cxy"
 import { Card } from "./components/card.cxy"
 import { Badge } from "./components/badge.cxy"
@@ -22,7 +22,7 @@ pub class PostCard: View {
     }
 
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("""
             <div class="post-card">
                 <div class="post-card-meta">
@@ -53,7 +53,7 @@ pub class HeroSection: View {
     }
 
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("""
             <section class="hero">
                 <div class="hero-inner">
@@ -80,7 +80,7 @@ pub class BlogPage: View {
     }
 
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("""
             <!DOCTYPE html>
             <html>

@@ -1,7 +1,7 @@
 module card
 
 import plugin "cxyml" as cxyml
-import { View } from "../../src/view.cxy"
+import { View, RenderScope } from "../../src/view.cxy"
 import { Badge } from "./badge.cxy"
 
 // A card container with a title, body text, and an optional badge label.
@@ -32,7 +32,7 @@ pub class Card: View {
     }
 
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("""
             <div class="card">
                 <div class="card-header">

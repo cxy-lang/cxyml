@@ -1,7 +1,7 @@
 module badge
 
 import plugin "cxyml" as cxyml
-import { View } from "../../src/view.cxy"
+import { View, RenderScope } from "../../src/view.cxy"
 
 // A small pill/badge for labels, statuses, and counts.
 //
@@ -22,7 +22,7 @@ pub class Badge: View {
     }
 
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("<span class={{ f\"badge badge-{_variant}\" }}>{{ _label }}</span>")
     }
 }

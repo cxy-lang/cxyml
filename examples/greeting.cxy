@@ -1,5 +1,5 @@
 import plugin "cxyml" as cxyml
-import { View } from "../src/view.cxy"
+import { View, RenderScope } from "../src/view.cxy"
 
 // ============================================================================
 // Greeting
@@ -26,7 +26,7 @@ pub class Greeting: View {
     }
 
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("greeting.cxyml")
     }
 }

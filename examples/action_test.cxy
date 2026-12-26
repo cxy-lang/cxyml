@@ -1,16 +1,17 @@
 import plugin "cxyml" as cxyml
-import { View } from "../src/view.cxy"
+import { View, RenderScope } from "../src/view.cxy"
 
 class MyCustomView: View {
     func `init`() {}
 
     @override
-    func action(id: strview, tag: strview): void {
+    func action(id: strview, tag: strview): bool {
         println("ACTION DISPATCHED -> id: '", id, "', tag: '", tag, "'")
+        return true
     }
 
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("""
             <div class="card">
                 <@action:ui-element attr="Hello" />
@@ -20,12 +21,12 @@ class MyCustomView: View {
     }
 }
 
-// A view that does NOT override action() — compiles and runs cleanly with no-op default!
+// A view that does NOT override action(): the default passes it up, and with no scope nobody handles it.
 class DefaultView: View {
     func `init`() {}
 
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("""
             <div class="default">
                 <@action:ui-element attr="Test" />

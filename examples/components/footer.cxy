@@ -1,7 +1,7 @@
 module footer
 
 import plugin "cxyml" as cxyml
-import { View } from "../../src/view.cxy"
+import { View, RenderScope } from "../../src/view.cxy"
 
 // A site footer component whose markup lives in an external .cxyml file.
 //
@@ -19,7 +19,7 @@ pub class Footer: View {
     }
 
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("footer.cxyml")
     }
 }

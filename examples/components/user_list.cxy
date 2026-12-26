@@ -1,7 +1,7 @@
 module user_list
 
 import plugin "cxyml" as cxyml
-import { View } from "../../src/view.cxy"
+import { View, RenderScope } from "../../src/view.cxy"
 import { Badge } from "./badge.cxy"
 import { Vector } from "stdlib/vector.cxy"
 
@@ -56,7 +56,7 @@ pub class UserList: View {
     }
 
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         var classUserList = "user-list".S
         cxyml::render("""
             <section class={{ classUserList }}>

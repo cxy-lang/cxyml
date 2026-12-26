@@ -1,13 +1,13 @@
 import plugin "cxyml" as cxyml
-import { View } from "../src/view.cxy"
+import { View, RenderScope } from "../src/view.cxy"
 
 class Child: View {
     func `init`() {}
 
     @override
-    func render(os: &OutputStream): void {
-        var p = this.parent()
-        if (p) {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
+        // The parent is the view of the frame this render was given
+        if scope {
             os << "Child knows its parent!"
         } else {
             os << "Child is an orphan"
@@ -19,7 +19,7 @@ class Parent: View {
     func `init`() {}
 
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("""
             <div class="parent">
                 <Child />

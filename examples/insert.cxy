@@ -1,5 +1,5 @@
 import plugin "cxyml" as cxyml
-import { View } from "../src/view.cxy"
+import { View, RenderScope } from "../src/view.cxy"
 
 class ChildComponent: View {
     - _msg: String
@@ -9,9 +9,8 @@ class ChildComponent: View {
     }
 
     @override
-    func render(os: &OutputStream): void {
-        var p = this.parent()
-        if p {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
+        if scope {
             cxyml::render("<em>{{ _msg }} (reparented to container!)</em>")
         } else {
             cxyml::render("<em>{{ _msg }}</em>")
@@ -29,7 +28,7 @@ class ContainerComponent: View {
     }
 
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("""
             <div class="box">
                 <h3>{{ _title }}</h3>

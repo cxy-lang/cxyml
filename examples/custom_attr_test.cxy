@@ -1,5 +1,5 @@
 import plugin "cxyml" as cxyml
-import { View, when } from "../src/view.cxy"
+import { View, RenderScope, when } from "../src/view.cxy"
 
 struct HxVals {
     - _json: String
@@ -35,7 +35,7 @@ class CustomAttrDemo: View {
     }
 
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("""
             <div class="container">
                 <button class="btn" {{ _vals }} {{ _disabled ? "disabled" : null }}>
@@ -82,7 +82,7 @@ class WhenDemo: View {
     }
 
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("""
             <div class="box" {{ when(_active, "enabled") }}>
                 <button {{ when(_active, "data-active") }}>Click</button>
