@@ -21,7 +21,8 @@ builds:
 
 dependencies:
   - name: cxy-core
-    path: ../cxy-core
+    repository: https://github.com/cxy-lang/cxy-core.git
+    version: '*'
 
 install:
   - name: cxyml
