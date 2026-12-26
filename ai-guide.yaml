@@ -21,16 +21,17 @@ entries:
     summary: Templates need the compile-time plugin import plus the runtime types from the `@cxyml` package.
     rules:
       - Import the plugin with `import plugin "cxyml" as cxyml`; templates are then written as `cxyml::render(...)`.
-      - 'Runtime exports of `@cxyml` (index.cxy): `ViewBase`, `View`, `CxymlOutputStream`, `htmlEscape`, `Quote`, `HxNotEmpty`,
-        `when`, and the element classes `Text`, `Button`, `Input`, `Label`, `Span`, `P`, `H1`, `H2`, `H3`, `A`, `Img`, `Div`.'
-      - The generated code refers to the macros `cxymlOutputStream` and `cxymlRenderAttribute`; they are global macros defined
-        in src/view.cxy, so no extra import is needed for them.
-      - The plugin is registered with a single action, `render` (src/plugin/index.c pluginInit).
+      - 'Runtime exports of `@cxyml` (index.cxy): `ViewBase`, `View`, `RenderScope`, `dispatch`, `CxymlOutputStream`,
+        `htmlEscape`, `Quote`, `HxNotEmpty`, `when`, and the element classes `Text`, `Button`, `Input`, `Label`, `Span`, `P`, `H1`, `H2`, `H3`, `A`, `Img`, `Div`.'
+      - The generated code refers to the macros `cxymlOutputStream`, `cxymlRenderAttribute`, `cxymlRenderScope`,
+        `cxymlDispatch` and `cxymlInsertView`; they are global macros defined in src/view.cxy, so no extra import is needed
+        for them. Import `RenderScope` for the `render` signature.
+      - The plugin is registered with a single action, `render` (src/plugin/index.cxy cxy_plugin_init).
     examples:
       - label: Imports used by ui-kit components
         code: |
           import plugin "cxyml" as cxyml
-          import { View } from "@cxyml"
+          import { View, RenderScope } from "@cxyml"
           import { SsrPageComponent } from "./ssr-component.cxy"
     pitfalls:
       - wrong: cxyml.render!((this, os), "<p>hi</p>")
@@ -53,24 +54,26 @@ entries:
       - where does cxyml write output
       - cxyml render outside render method
     summary: '`cxyml::render` (imported via `setup/plugin-import`) takes inline markup or a `.cxyml` path, writes to `os`
-      from `View.render(os)` (`views/view-model`) by default or to an explicit stream variable, and expands in place into a
-      block of statements.'
+      from `View.render(os, scope)` (`views/view-model`) by default or to an explicit stream variable, passes the render scope
+      `scope` (or a named one) to children and actions, and expands in place into a block of statements.'
     rules:
       - 'One argument: `cxyml::render("""markup""")` writes to the identifier `os`, resolved from the enclosing scope (normally
-        `render(os: &OutputStream)`).'
+        `render(os: &OutputStream, scope: &const RenderScope? = null)`).'
       - 'Two arguments: `cxyml::render(stream, """markup""")`; `stream` must be a plain identifier or path, otherwise the
-        error says to capture it first (`var s = expr`). Three or more arguments is an error.'
+        error says to capture it first (`var s = expr`).'
+      - 'Three arguments: `cxyml::render(stream, sc, """markup""")` uses `sc` (a plain identifier or path) as the render
+        scope instead of `scope`. Four or more arguments is an error.'
       - The markup argument must be a string literal.
       - A literal ending in `.cxyml` with no `<`, `{` or line break in it is a file path, read from disk relative to the
         directory of the calling .cxy file; its parse tree is cached by path and mtime for the compiler run.
       - The call expands to a block in the same scope, so locals declared before the call are visible in `{{ }}`.
-      - Components, `<@insert>` and `<@action:tag>` emit `this.setParent`/`this.action` calls, so templates using them must
-        be inside a method of a `ViewBase` subclass.
+      - Components, `<@insert>` and `<@action:tag>` emit code using `this` and `scope`, so templates using them must be inside
+        a method of a `ViewBase` subclass with `scope` in scope (normally `render(os, scope)`), as every write needs `os`.
     examples:
       - label: Inline template in render (ui-kit styles.cxy)
         code: |
           @override
-          func render(os: &OutputStream): void {
+          func render(os: &OutputStream, scope: &const RenderScope? = null): void {
               var table = this.moduleTable()
               if !table {
                   return
@@ -426,16 +429,17 @@ entries:
       - component
       - props
       - uppercase
-      - setParent
+      - RenderScope
     intent:
       - use a component in cxyml
       - pass props to component
       - component attribute order
       - component children not rendered
-    summary: An uppercase tag constructs the class with its attribute values as positional arguments, sets its parent and
-      renders it.
+    summary: An uppercase tag constructs the class with its attribute values as positional arguments and renders it in a
+      render-scope frame for `this`.
     rules:
-      - '`<Comp a={{ x }} b="y" />` becomes `{ var _cxymlN = Comp(x, "y"); _cxymlN.setParent(this); _cxymlN.render(os) }`.'
+      - '`<Comp a={{ x }} b="y" />` becomes `{ var _cxymlN = Comp(x, "y"); var _cxymlNScope = cxymlRenderScope!(this, scope);
+        _cxymlN.render(os, &_cxymlNScope) }`.'
       - 'Attribute names are ignored: values are passed in the order written, so they must match the constructor''s parameter
         order.'
       - Static values are plain string literals; `{{ }}` values are passed as written (write `&x` to pass a reference).
@@ -479,9 +483,13 @@ entries:
       - insert a view into a template
       - slot content cxyml
     summary: '`<@insert view={{ v }} />` renders an existing `View` (`views/view-model`, typically passed via component props
-      in `components/tags-and-props`), setting its parent to `this` and calling `v.render(os)` at that point.'
+      in `components/tags-and-props`) at that point, in a render-scope frame for `this`.'
     rules:
-      - It becomes `{ var _cxymlN = v; _cxymlN.setParent(this); _cxymlN.render(os) }`.
+      - It becomes `{ var _cxymlN = cxymlInsertView!(v); var _cxymlNScope = cxymlRenderScope!(this, scope);
+        _cxymlN.render(os, &_cxymlNScope) }`.
+      - '`v` may be a view, a `&View` or a `&const View` borrowed from props: `insertView` takes an owner of the shared handle,
+        nothing is copied and the view is not written to.'
+      - The same view may be inserted in several places; each render sees its own parent.
       - '`view={{ expr }}` is required; without it the error is `<@insert> requires a ''view={{ expr }}'' attribute`. Any other
         attribute is an error.'
       - Write it `<@insert view={{ v }} />`, `<@insert view={{ v }}>` or `<@insert view={{ v }}></@insert>`; only `</@insert>`
@@ -512,15 +520,16 @@ entries:
       - register a custom element js module
       - what does @record do
       - action hook cxyml
-    summary: '`<@id:tag ...>` writes `<tag ...>` and first calls `this.action("id", "tag")` (`ViewBase.action` in `views/view-model`);
-      ui-kit''s `SsrPageComponent` (`views/ssr-page-component`) uses `@record` to collect custom-element tags.'
+    summary: '`<@id:tag ...>` writes `<tag ...>` and first calls `dispatch(scope, this, "id", "tag")`, which offers the action
+      to `this` and then each view up the render scope (`views/view-model`) until one handles it; ui-kit''s `SsrRoot`
+      (`views/ssr-page-component`) handles `record` to collect custom-element tags.'
     rules:
-      - The open tag `<@id:tag>` emits `this.action("id", "tag")` before the element, then a normal `<tag ...>`.
+      - The open tag `<@id:tag>` emits `cxymlDispatch!(scope, this, "id", "tag")` before the element, then a normal `<tag ...>`.
       - Close it with `</@id:tag>` or `</tag>`.
-      - '`ViewBase.action(id, tag)` is a virtual no-op by default; it works on component tags too.'
-      - '`SsrPageComponent.action` forwards `record` to the response `SsrRoot`, which adds the tag to a set so the page loads
-        that element''s JS module.'
-      - Without a root (a component rendered alone), nothing is recorded.
+      - '`ViewBase.action(id, tag): bool` returns true when it handled the action (dispatch stops) and false to pass it up;
+        the default returns false. Any ancestor can handle an action; it works on component tags too.'
+      - The response `SsrRoot` handles `record` by adding the tag to a set so the page loads that element's JS module.
+      - Without a scope (a component rendered alone), only the view itself is asked, so nothing is recorded.
     examples:
       - label: Recording a custom element (migent inbox.cxy)
         code: |
@@ -621,30 +630,39 @@ entries:
       - ViewBase
       - View
       - render
-      - setParent
-      - rootParent
+      - RenderScope
+      - dispatch
       - action
     intent:
       - what is a cxyml view
       - write a cxyml component class
       - parent of a view
-    summary: Components are classes deriving from `View` (or ui-kit's `SsrPageComponent`) that override `render(os)`.
+      - root of a view
+    summary: Components are classes deriving from `View` (or ui-kit's `SsrPageComponent`) that override
+      `render(os, scope)`; a view's parent and root come from the render scope, not the view.
     rules:
-      - '`ViewBase`: attribute map (`setAttribute`, `getAttribute`, `setClass`, `addClass`, `setId`), parent links (`setParent`,
-        `parent()`, `rootParent()`), `virtual action(id, tag)` (no-op), and abstract `virtual render(os: &OutputStream)`.'
-      - '`rootParent()` walks to the topmost ancestor and caches it.'
+      - '`ViewBase`: attribute map (`setAttribute`, `getAttribute`, `setClass`, `addClass`, `setId`),
+        `virtual action(id, tag): bool` (false: pass it up), and abstract
+        `virtual render(os: &OutputStream, scope: &const RenderScope? = null)`. Overrides repeat `= null`. A view keeps no parent.'
+      - '`RenderScope` is a stack frame: `view` (the view that made it), `up` (the frame above or null), `root` (the outermost
+        view, fixed when made) and `parent()` (`up`''s view). Make one with `RenderScope(view, up = null)`.'
+      - 'Inside `render(os, scope)`: `scope&.view` is the parent, `scope&.root` the root, `scope&.parent()` the parent''s parent;
+        `scope` is null when the view is rendered alone (`renderToString()`, `view.render(&out)`).'
+      - A hand-written render of a child passes a frame along, `var frame = RenderScope(this, scope); child.render(os, &frame)`,
+        otherwise the child loses the chain.
+      - '`dispatch(scope, origin, id, tag): bool` asks `origin.action`, then each frame''s view going up, until one returns true.'
       - '`View: ViewBase` adds children (`addChild`, `removeChild`, `clearChildren`, `childrenCount`), `_tag`, `renderToString()`,
         and a default `render` writing `<tag attrs>children</tag>`; a void tag writes `<tag attrs />`, a view with no tag only
         its children.'
       - '`View.render` filters attribute names, escapes values and drops unsafe URL attributes (`renderAttributes`); `Text`
         escapes its content.'
-      - '`setParent` clears the cached `rootParent()`.'
-      - The plugin calls `setParent(this)` on every component and inserted view, building the parent chain during rendering.
+      - The plugin renders every component and inserted view in a frame for `this`, so the chain is built on the stack during
+        rendering and nothing is written into a view.
     examples:
       - label: A minimal component
         code: |
           import plugin "cxyml" as cxyml
-          import { View } from "@cxyml"
+          import { View, RenderScope } from "@cxyml"
 
           pub class Greeting: View {
               - _name: String
@@ -652,11 +670,16 @@ entries:
               func `init`(name: String) { _name = &&name }
 
               @override
-              func render(os: &OutputStream): void {
+              func render(os: &OutputStream, scope: &const RenderScope? = null): void {
                   cxyml::render("""<h1>Hello, {{ _name }}!</h1>""")
               }
           }
     pitfalls:
+      - wrong: 'child.render(os)   // in a hand-written render'
+        right: |-
+          var frame = RenderScope(this, scope)
+          child.render(os, &frame)
+        why: The child gets no scope, so it has no parent or root and its actions reach only itself.
     see_also:
       - cxy:@cxyml#views/ssr-page-component
       - cxy:@cxyml#components/tags-and-props
@@ -673,12 +696,12 @@ entries:
       - base class for ui-kit components
       - how ui-kit collects custom element tags
       - page component migent
-    summary: 'ui-kit''s `SsrPageComponent: View` forwards `record` actions to the per-request `SsrRoot` reached through `rootParent()`.'
+    summary: 'ui-kit''s per-request `SsrRoot` is the root of the render scope; `record` actions go up the scope to it.'
     rules:
-      - For each request, `Ssr` creates `SsrRoot()`, calls `setParent(&root)` on the page (or its layout), and renders into
-        the response body.
-      - '`SsrPageComponent.action("record", tag)` forwards to the root; `SsrRoot.action` adds the tag to a `HashSet[strview]`.'
-      - '`moduleTable()` and `recorded()` return the root''s table and tag set, or null without a root.'
+      - For each request, `Ssr` creates `SsrRoot()` and renders the page (or its layout) into the response body with a frame
+        for it (`var frame = RenderScope(&root); page.render(os, &frame)`).
+      - '`SsrRoot.action("record", tag)` adds the tag to a `HashSet[strview]` and returns true.'
+      - '`moduleTable(scope)` and `recorded(scope)` return the table and tag set of `scope.root`, or null without one.'
       - Pages are `SsrPageComponent` classes with `@page("path")`, `type Props`, and a static `process` that returns the props
         (or a `Model[Props, LayoutProps]`).
     examples:
@@ -692,7 +715,7 @@ entries:
               func `init`(props: InboxPageProps) { _props = &&props }
 
               @override
-              func render(os: &OutputStream): void {
+              func render(os: &OutputStream, scope: &const RenderScope? = null): void {
                   var header = PageHeaderProps{ title: "Inbox".S, subtitle: "What needs you, across every project.".S, actions: AddProjectButton() }
                   cxyml::render("""
                       <@record:migent-projects>
@@ -705,9 +728,9 @@ entries:
               }
           }
     pitfalls:
-      - wrong: 'class MyWidget: View  // renders <ui-copy-field>'
-        right: 'class MyWidget: SsrPageComponent'
-        why: Only `SsrPageComponent` forwards `record` to the root; a plain `View` ignores it.
+      - wrong: <ui-copy-field>...</ui-copy-field>
+        right: <@record:ui-copy-field>...</@record:ui-copy-field>
+        why: Only a `record` action reaches the root; a bare custom element is not recorded and its module is not loaded.
     see_also:
       - cxy:@cxyml#components/record-action
       - cxy:@cxyml#views/view-model

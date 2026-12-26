@@ -12,10 +12,11 @@ ui-kit and migent.
 
 ```cxy
 import plugin "cxyml" as cxyml          // the compile-time plugin
-import { View, when } from "@cxyml"     // runtime: View, ViewBase, when, htmlEscape, HxNotEmpty, Quote, CxymlOutputStream
+import { View, RenderScope, when } from "@cxyml"     // runtime: View, ViewBase, RenderScope, dispatch, when, htmlEscape, ...
 ```
 
-A template lives inside a method that has an `os: &OutputStream` in scope. Normally that is `render`:
+A template lives inside a method that has an `os: &OutputStream` and a `scope: &const RenderScope?` in scope. Normally that is
+`render`, and every override repeats the default `= null`:
 
 ```cxy
 pub class Badge: SsrPageComponent {
@@ -24,7 +25,7 @@ pub class Badge: SsrPageComponent {
     func `init`(props: BadgeProps) { _props = &&props }
 
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("""
             <span {{ HxClass("ui-badge", &_props.className) }} {{ HxVariant(&_props.variant) }}>{{ if _props.text != null }}{{ _props.text }}{{ /if }}</span>
         """)
@@ -38,6 +39,7 @@ pub class Badge: SsrPageComponent {
 |------|-------------|
 | `cxyml::render("""<markup>""")` | the identifier `os` |
 | `cxyml::render(out, """<markup>""")` | `out`, which must be a plain identifier or path |
+| `cxyml::render(out, sc, """<markup>""")` | `out`, with `sc` as the render scope instead of `scope` (same rules) |
 | `cxyml::render("file.cxyml")` | `os`, with the markup read from `file.cxyml` |
 
 - **Stream argument.** The stream argument cannot be a call or another expression. The plugin copies it into every write, so an
@@ -46,8 +48,9 @@ pub class Badge: SsrPageComponent {
 - **File templates.** A literal ending in `.cxyml` is loaded from that path, relative to the directory of the `.cxy` file that
   makes the call. Each file is parsed once per compiler run.
 
-The plugin emits `this.action(...)` and `child.setParent(this)` for components, `<@insert>` and `<@record:...>`. Templates that
-use any of them must therefore sit in a method of a `ViewBase` subclass.
+For components, `<@insert>` and `<@record:...>` the plugin emits code that uses `this` and `scope` (section 11). Templates that
+use any of them must therefore sit in a method of a `ViewBase` subclass with `scope` in scope (or name it). A template without
+them only needs `os`.
 
 ---
 
@@ -158,8 +161,8 @@ becomes:
 ```cxy
 {
     var _cxyml0 = Badge(_badge)
-    _cxyml0.setParent(this)
-    _cxyml0.render(os)
+    var _cxyml0Scope = cxymlRenderScope!(this, scope)    // RenderScope(this, scope), on the stack
+    _cxyml0.render(os, &_cxyml0Scope)
 }
 ```
 
@@ -172,8 +175,8 @@ becomes:
 - **Compile errors, not dropped:** flag attributes, unnamed `{{ }}` attributes, `{{ }}` inside a quoted value, and children of
   a component (`<Card><p>x</p></Card>`). To pass content into a component, pass views in its props and `<@insert>` them
   (section 6). To pass literal text that contains `{{`, use an expression: `excerpt={{ "Using {{ }}" }}`.
-- **The parent is set.** `setParent(this)` makes the component's `rootParent()` lead to the response root. `<@record>` relies on
-  this.
+- **The scope goes down.** The component renders in a frame for `this`, so its `scope.view` is this view and its
+  `scope.root` the response root. `<@record>` relies on this.
 
 ---
 
@@ -185,7 +188,8 @@ becomes:
 <main class="ui-shell-content">{{ if _props.content != null }}<@insert view={{ _props.content }} />{{ /if }}</main>
 ```
 
-It becomes `{ var _cxymlN = expr; _cxymlN.setParent(this); _cxymlN.render(os) }`.
+It becomes `{ var _cxymlN = cxymlInsertView!(expr); var _cxymlNScope = cxymlRenderScope!(this, scope); _cxymlN.render(os, &_cxymlNScope) }`.
+`insertView` takes an owner of the view's shared handle (no copy), so `expr` may be a `&const View` borrowed from props.
 
 - The `view={{ ... }}` attribute is required. Without it you get the error `<@insert> requires a 'view={{ expr }}' attribute`.
 - It takes no other attribute: any other (named or unnamed) is a compile error.
@@ -270,11 +274,14 @@ is the index. The templates in ui-kit and migent all use `entry.0`, `opt.0` and 
 
 ## 10. `<@action:tag>` and `<@record:tag>`
 
-`<@id:tag attrs...>...</@id:tag>` writes a normal `<tag ...>...</tag>`, but first calls `this.action("id", "tag")`.
+`<@id:tag attrs...>...</@id:tag>` writes a normal `<tag ...>...</tag>`, but first calls `dispatch(scope, this, "id", "tag")`
+(through the `cxymlDispatch` macro).
 
+- `dispatch` asks `this.action("id", "tag")`, then the view of each frame going up the scope, until one returns true.
+- `action(id, tag): bool` returns true when it handled the action (dispatch stops), false to pass it up. The default
+  returns false. Any ancestor can handle an action: a layout, a form, the root.
 - The closing tag can be `</@id:tag>` or `</tag>`.
 - This works on components too.
-- `ViewBase.action` does nothing by default.
 
 ui-kit uses the id `record`:
 
@@ -282,8 +289,7 @@ ui-kit uses the id `record`:
 <@record:ui-pagination target={{ _props.target }} {{ HxMode(&_props.mode) }}><PaginationNav props={{ &_props }} /></@record:ui-pagination>
 ```
 
-`SsrPageComponent.action("record", tag)` passes the tag up to the response's `SsrRoot` through `rootParent()`. `SsrRoot`
-stores it in a set, and the page then loads that custom element's JS module. Any component that renders a ui-kit custom
+The action goes up the scope to the response's `SsrRoot`, which handles `record`: it stores the tag in a set, and the page then loads that custom element's JS module. Any component that renders a ui-kit custom
 element (`ui-tabs`, `ui-popover`, ...) must use `<@record:...>`. Otherwise its script is not loaded.
 
 ---
@@ -293,12 +299,19 @@ element (`ui-tabs`, `ui-popover`, ...) must use `<@record:...>`. Otherwise its s
 All of these live in `src/view.cxy`.
 
 - **`ViewBase`**
-  - Has an attribute map and parent links: `setParent`, `parent()`, and `rootParent()`. `rootParent()` caches the topmost
-    ancestor; `setParent` clears the cache.
-  - Has the `virtual action(id, tag)` hook and the abstract `virtual render(os)`.
+  - Has an attribute map, the `virtual action(id, tag): bool` hook and the abstract
+    `virtual render(os: &OutputStream, scope: &const RenderScope? = null)`. It keeps no parent.
+- **`RenderScope`** (a `@scoped` struct, made on the stack)
+  - `view` (the view that made the frame), `up` (the frame above, or null) and `root` (the outermost view, fixed when the
+    frame is made: `up ? up.root : view`); `parent()` is `up`'s view.
+  - Inside `render(os, scope)`: `scope.view` is the parent, `scope.root` the root, `scope.parent()` the parent's parent.
+    `scope` is null when the view is rendered on its own; then there are no ancestors and an action reaches only the view.
+  - The same view inserted in two places gets a different chain in each.
+  - A hand-written render of a child passes a frame along: `var frame = RenderScope(this, scope); child.render(os, &frame)`.
+- **`dispatch(scope, origin, id, tag): bool`** offers an action to `origin`, then up the scope.
 - **`View: ViewBase`**
   - Adds children (`addChild`, `removeChild`, `clearChildren`) and a `_tag`.
-  - Its default `render` writes `<tag attrs>children</tag>`; a void tag writes `<tag attrs />`; a view with no tag writes only
+  - Its default `render` writes `<tag attrs>children</tag>`, each child in a frame for the View; a void tag writes `<tag attrs />`; a view with no tag writes only
     its children.
   - Attribute names are filtered, values escaped, and a URL attribute (`href`, `src`, ...) with an unsafe value
     (`javascript:`, `data:`, ...) is left out (`renderAttributes`).
@@ -310,14 +323,14 @@ All of these live in `src/view.cxy`.
 
 `ui-kit/src/ssr-component.cxy` adds the response model.
 
-- **The root.** For each request, `Ssr` creates an `SsrRoot`, calls `setParent(&root)` on the page (or layout), and renders
-  it into the response body.
-- **The chain.** Because the plugin calls `setParent(this)` for every component and inserted view, each nested
-  `SsrPageComponent` can reach the root through `rootParent()`.
-- **What it reaches.** Through the root it reaches:
-  - `action("record", tag)`, which records a tag;
-  - `moduleTable()`;
-  - `recorded()`.
+- **The root.** For each request, `Ssr` creates an `SsrRoot` and renders the page (or layout) into the response body with a
+  frame for it: `var frame = RenderScope(&root); page.render(os, &frame)`.
+- **The chain.** Because every component and inserted view renders in a frame for its parent, each nested
+  `SsrPageComponent` reaches the root as `scope.root`.
+- **What it reaches.** Through the scope it reaches:
+  - `record` actions, which `SsrRoot` handles by recording the tag;
+  - `moduleTable(scope)`;
+  - `recorded(scope)`.
 - **Without a root** (a component rendered alone, as in a test), nothing is recorded.
 
 A page in migent, shortened:
@@ -331,7 +344,7 @@ pub class InboxPage: SsrPageComponent {
     func `init`(props: InboxPageProps) { _props = &&props }
 
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         var header = PageHeaderProps{ title: "Inbox".S, subtitle: "What needs you, across every project.".S, actions: AddProjectButton() }
         cxyml::render("""
             <@record:migent-projects>

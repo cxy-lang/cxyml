@@ -8,7 +8,7 @@ Components are plain Cxy classes that extend `View` and implement a `render` met
 
 ```cxy
 import plugin "cxyml" as cxyml
-import { View } from "@cxyml"
+import { View, RenderScope } from "@cxyml"
 
 pub class Greeting: View {
     - _name:    String;
@@ -20,7 +20,7 @@ pub class Greeting: View {
     }
 
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("""
             <div class="card">
                 <h1>Hello, {{ _name }}!</h1>
@@ -59,16 +59,21 @@ Then import it in your source file:
 
 ```cxy
 import plugin "cxyml" as cxyml
-import { View, ViewBase, htmlEscape } from "@cxyml"
+import { View, ViewBase, RenderScope, htmlEscape } from "@cxyml"
 ```
 
 ## Calling `cxyml::render`
 
 | Form | Writes to |
 |------|-----------|
-| `cxyml::render("markup")` | `os`, the `render(os)` parameter in scope |
+| `cxyml::render("markup")` | `os`, the `render(os, scope)` parameter in scope |
 | `cxyml::render("file.cxyml")` | `os`; the file is read at compile time, relative to the calling source file |
 | `cxyml::render(stream, "markup")` | `stream`, which must be a plain variable or path (it is repeated in every write) |
+| `cxyml::render(stream, sc, "markup")` | `stream`, passing the render scope `sc` (a plain variable or path) instead of `scope` |
+
+Components, `<@insert>` and `<@id:tag>` refer to the render scope by the name `scope`, as every write refers to `os`, so
+a template using them must sit inside `render(os, scope)` (or name both). Overrides repeat the default:
+`func render(os: &OutputStream, scope: &const RenderScope? = null): void`.
 
 A string counts as a file path only when it ends in `.cxyml` and has no `<`, `{` or line break in it.
 
@@ -218,7 +223,7 @@ Within one compiler run each file is read and parsed once.
 
 ```cxy
 @override
-func render(os: &OutputStream): void {
+func render(os: &OutputStream, scope: &const RenderScope? = null): void {
     cxyml::render("greeting.cxyml")
 }
 ```
@@ -240,7 +245,7 @@ func render(os: &OutputStream): void {
 ### Components
 
 Use other `View` subclasses as tags directly in your markup. Uppercase tags are treated as components: the tag becomes
-a constructor call, then `setParent(this)` and `render(os)`.
+a constructor call, then `render(os, &frame)` with a `RenderScope` frame for `this` (see below).
 
 ```cxyml
 <div class="layout">
@@ -261,13 +266,33 @@ a compile error rather than being dropped. Pass content as a prop and write it w
 
 ### Inserting a view: `<@insert>`
 
-`<@insert view={{ expr }} />` renders an existing view in place: `var v = expr; v.setParent(this); v.render(os)`.
-`view` is its only attribute. It may be written `<@insert view={{ v }}>` or `<@insert view={{ v }}></@insert>`.
+`<@insert view={{ expr }} />` renders an existing view in place, with a frame for `this`, like a component. `expr` may be
+a view, a `&View` or a `&const View` (a view borrowed from props it doesn't own); views are shared handles, so nothing is
+copied. `view` is its only attribute. It may be written `<@insert view={{ v }}>` or `<@insert view={{ v }}></@insert>`.
+
+### The render scope
+
+A view keeps no parent: where it is rendered is the render's business. Each component and `<@insert>` gets a
+`RenderScope` frame made on the stack for the view whose template has it:
+
+```cxy
+pub struct RenderScope {
+    view: &ViewBase                 // the view that rendered this one: its parent
+    up: &const RenderScope?         // the frame above (null at the top)
+    root: &ViewBase                 // the outermost view of the chain
+    const func parent(): &ViewBase? // up's view: the parent's parent
+}
+```
+
+Inside `render(os, scope)`, `scope.view` is the parent and `scope.root` the root; `scope` is null when the view is
+rendered on its own (`view.render(&out)`, `renderToString()`). The same view inserted in two places sees a different
+parent in each. A hand-written render passes a frame along: `var frame = RenderScope(this, scope); child.render(os, &frame)`.
 
 ### Action hooks: `<@id:tag>`
 
-`<@record:div class="x">...</div>` calls `this.action("record", "div")` and then writes `<div class="x">...</div>`.
-`ViewBase.action` does nothing unless overridden.
+`<@record:div class="x">...</div>` calls `dispatch(scope, this, "record", "div")` and then writes
+`<div class="x">...</div>`. `dispatch` offers the action to `this`, then to each view up the scope, until one's
+`action(id, tag): bool` returns true (handled). `ViewBase.action` returns false, passing it up.
 
 ## Built-in Elements
 
@@ -317,9 +342,16 @@ Base class for all renderable components.
 | `setClass(name)` | Set the `class` attribute |
 | `addClass(name)` | Append a class name |
 | `setId(id)` | Set the `id` attribute |
-| `setParent(view)` / `rootParent()` | Parent link and cached root |
-| `action(id, tag)` | Hook for `<@id:tag>` markup |
-| `render(os)` | Write HTML to an `OutputStream` |
+| `action(id, tag): bool` | Hook for `<@id:tag>` markup; true = handled, false = pass it up |
+| `render(os, scope = null)` | Write HTML to an `OutputStream`, inside the render scope `scope` |
+
+### `RenderScope` and `dispatch`
+
+| Item | Description |
+|------|-------------|
+| `RenderScope(view, up = null)` | A frame for `view` under `up`; `root` is `up.root`, or `view` without `up` |
+| `scope.view` / `scope.root` / `scope.parent()` | The parent, the root, the parent's parent |
+| `dispatch(scope, origin, id, tag): bool` | Offers an action to `origin`, then up the scope; true when handled |
 
 ### `View`
 

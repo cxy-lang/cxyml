@@ -34,7 +34,7 @@ pub class MyPage: View {
     }
 
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("""
             <div class="page">
                 <h1>{{ _title }}</h1>
@@ -55,7 +55,7 @@ import { Header, Footer } from "./layout.cxy"
 
 pub class AppShell: View {
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("""
             <div class="app">
                 <Header />
@@ -81,8 +81,8 @@ Generates:
 
 ```cxy
 var _cxyml1 = MyPage(pageTitle, "A static subtitle")
-_cxyml1.setParent(this)
-_cxyml1.render(os)
+var _cxyml1Scope = cxymlRenderScope!(this, scope)
+_cxyml1.render(os, &_cxyml1Scope)
 ```
 
 ---
@@ -308,8 +308,8 @@ Uppercase tags instantiate the component class and call its `render` method:
 ```cxy
 {
     var _cxyml0 = MyComponent("Hello")
-    _cxyml0.setParent(this)
-    _cxyml0.render(os)
+    var _cxyml0Scope = cxymlRenderScope!(this, scope)
+    _cxyml0.render(os, &_cxyml0Scope)
 }
 ```
 
@@ -343,8 +343,8 @@ _xmlStream << _title
 os << "</h1>"
 {
     var _cxyml0 = MyWidget(count)
-    _cxyml0.setParent(this)
-    _cxyml0.render(os)
+    var _cxyml0Scope = cxymlRenderScope!(this, scope)
+    _cxyml0.render(os, &_cxyml0Scope)
 }
 os << "<p>Footer text</p></div>"
 ```
@@ -840,7 +840,7 @@ pub class HomePage: View {
     }
 
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("""
             <div class="home">
                 <h1>Welcome, {{ _username }}!</h1>
@@ -868,7 +868,7 @@ pub class Dashboard: View {
     }
 
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         cxyml::render("""
             <div class="dashboard">
                 <Navbar title="Dashboard" />
@@ -886,7 +886,7 @@ pub class Dashboard: View {
 
 ```cxy
 @override
-func render(os: &OutputStream): void {
+func render(os: &OutputStream, scope: &const RenderScope? = null): void {
     cxyml::render("templates/dashboard.cxyml")
 }
 ```
@@ -959,7 +959,8 @@ writes `<h1>Hello Alice</h1>` at runtime.
 ### Phase 5: Advanced Features
 - Conditional rendering and loops: built as `{{ if }}` / `{{ else if }}` / `{{ else }}` / `{{ /if }}` and
   `{{ for x in xs }}` / `{{ /for }}` directives, not as `if=` / `for=` attributes.
-- `<@insert view={{ v }} />` renders an existing view; `<@id:tag>` calls `this.action("id", "tag")`.
+- `<@insert view={{ v }} />` renders an existing view; `<@id:tag>` calls `dispatch(scope, this, "id", "tag")`,
+  which offers the action to `this` and then up the render scope until one `action` returns true.
 - Slot/children composition: **not built**. Children of a component are a compile error.
 
 ---
