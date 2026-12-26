@@ -369,55 +369,86 @@ pub func renderAttribute[T](os: &OutputStream, xmlStream: &CxymlOutputStream, va
 macro cxymlRenderAttribute(OS, XMLSTREAM, ARGS) = (module.renderAttribute(OS!, XMLSTREAM!, ARGS!))
 
 // ============================================================================
+// RenderScope — the chain of views a render is inside
+// ============================================================================
+
+/// One step of a render: the view rendering now (`view`), the frame of the render above it (`up`), and the outermost
+/// view of the chain (`root`, fixed when the frame is made). The generated code makes a frame on the stack for each
+/// component and `<@insert>`, with `this` as the view, and passes it to the child's `render`, so the child's
+/// `scope.view` is its parent. Nothing is stored in a view: the same view rendered in two places sees two chains.
+@scoped
+pub struct RenderScope {
+    view: &ViewBase
+    up: &const RenderScope? = null
+    root: &ViewBase
+
+    /// A frame for `view` under `up` (none for the top of a chain). `root` is `up`'s root, or `view` when there is no
+    /// `up`.
+    func `init`(view: &ViewBase, up: &const RenderScope? = null) {
+        this.view = view
+        this.up = up
+        if up {
+            this.root = up&.root
+        } else {
+            this.root = view
+        }
+    }
+
+    /// The view of the frame above, or null at the top of the chain.
+    const func parent(): &ViewBase? {
+        if up {
+            return up&.view
+        }
+        return null
+    }
+}
+
+/// Offers action `id` on element `tag` to `origin`, then to the view of each frame of `scope` going up, until one's
+/// `action` returns true. Returns true when one handled it. The plugin emits it (through the `cxymlDispatch` macro)
+/// for `<@id:tag ...>` markup, just before the tag is written. With no scope only `origin` is asked.
+pub func dispatch(scope: &const RenderScope?, origin: &ViewBase, id: strview, tag: strview): bool {
+    if origin.action(id, tag) {
+        return true
+    }
+    var frame = scope
+    while frame {
+        var v = frame&.view
+        if v.action(id, tag) {
+            return true
+        }
+        frame = frame&.up
+    }
+    return false
+}
+
+/// An owner of the view `view` refers to (views are shared handles: no copy of the view is made), so a view
+/// borrowed as `&const` can be rendered. The plugin emits it (through `cxymlInsertView`) for `<@insert view={{ v }} />`.
+pub func insertView(view: &const ViewBase): ViewBase => @copy view
+
+/// Global macro — the plugin emits `cxymlRenderScope(this, scope)` for the frame passed to a child's render.
+macro cxymlRenderScope(VIEW, UP) = (module.RenderScope(VIEW!, UP!))
+
+/// Global macro — the plugin emits `cxymlDispatch(scope, this, "id", "tag")` for `<@id:tag ...>` markup.
+macro cxymlDispatch(SCOPE, ORIGIN, ID, TAG) = (module.dispatch(SCOPE!, ORIGIN!, ID!, TAG!))
+
+/// Global macro — the plugin emits `cxymlInsertView(expr)` for the view of an `<@insert>`.
+macro cxymlInsertView(VIEW) = (module.insertView(VIEW!))
+
+// ============================================================================
 // ViewBase — attribute management and render contract
 // ============================================================================
 
-/// The base of every cxyml view: a parent link, an optional attribute map, the `action` hook and the
-/// `render(os)` contract. Classes that use `cxyml::render` usually extend `View` (or ui-kit's SsrPageComponent).
+/// The base of every cxyml view: an optional attribute map, the `action` hook and the `render(os, scope)` contract.
+/// Classes that use `cxyml::render` usually extend `View` (or ui-kit's SsrPageComponent). A view keeps no parent:
+/// where it is rendered is the render's `RenderScope`.
 pub class ViewBase {
     - _attributes: AttributeMap = null;
-    - _parent: @weak This = Weak[This]();
-    - _rootParent: @weak This = Weak[This]();
 
-    /// Sets the parent view. The generated code calls it with `this` before rendering a component or an
-    /// `<@insert>`ed view. Clears the cached root, so `rootParent` looks it up again.
-    @inline
-    func setParent(parent: &This): void {
-        _parent = Weak[This](parent)
-        _rootParent = Weak[This]()
-    }
-
-    /// The parent view, or null for a root.
-    @inline
-    func parent(): This? => _parent.upgrade()
-
-    /// Hook called by `<@id:tag ...>` markup (for example `<@record:div>`) just before the tag is written, with
-    /// `id` the part before the colon and `tag` the element name. Does nothing unless overridden.
-    virtual func action(@unused id: strview, @unused tag: strview): void {}
-
-    /// The top-most ancestor (the view with no parent), or null when this view has no parent. Cached after the
-    /// first call; `setParent` clears the cache.
-    @inline
-    func rootParent(): This? {
-        var cached = _rootParent.upgrade()
-        if cached {
-            return &&cached
-        }
-        var first = _parent.upgrade()
-        if !first {
-            return null
-        }
-
-        var p: This = &&*first
-        while true {
-            var next = p._parent.upgrade()
-            if !next {
-                _rootParent = Weak[This](&p)
-                return &&p
-            }
-            p = &&*next
-        }
-        return null
+    /// Hook for `<@id:tag ...>` markup (for example `<@record:div>`), with `id` the part before the colon and `tag`
+    /// the element name. `dispatch` offers the action to the rendering view, then to each view above it in the render
+    /// scope: return true when this view handled it (dispatch stops), false to pass it up. The default passes it up.
+    virtual func action(@unused id: strview, @unused tag: strview): bool {
+        return false
     }
 
     /// Sets attribute `key` to `value`, replacing an earlier value. Creates the map on first use.
@@ -518,8 +549,10 @@ pub class ViewBase {
         setAttribute("id".S, &&id)
     }
 
-    /// Writes this view's HTML to `os`. Subclasses implement it, usually with `cxyml::render(...)`.
-    virtual func render(os: &OutputStream): void
+    /// Writes this view's HTML to `os`. Subclasses implement it, usually with `cxyml::render(...)`, and repeat the
+    /// default: `func render(os: &OutputStream, scope: &const RenderScope? = null): void`. `scope` is the frame of the
+    /// render this view is inside (its view is the parent); null when rendered on its own.
+    virtual func render(os: &OutputStream, scope: &const RenderScope? = null): void
 }
 
 // ============================================================================
@@ -539,48 +572,37 @@ pub class View: ViewBase {
 
     // Child management
 
-    /// Appends `child` and makes this view its parent.
+    /// Appends `child`. It renders inside this view, with this view as its parent in the render scope.
     func addChild(child: This): void {
         if _children == null {
             _children = Vector[ViewBase]()
         }
-        child._parent = Weak[ViewBase](this)
-        child._rootParent = Weak[ViewBase]()
         _children.push(&&child)
     }
 
-    /// Removes the child at `index` and clears its parent. Returns false when `index` is out of range.
+    /// Removes the child at `index`. Returns false when `index` is out of range.
     func removeChild(index: u64): bool {
         if _children == null || index >= _children.size() {
             return false
         }
-        _children.[index as i32]._parent = Weak[ViewBase]()
-        _children.[index as i32]._rootParent = Weak[ViewBase]()
         _children.removeAt(index as i32)
         return true
     }
 
-    /// Removes every child and clears their parents.
+    /// Removes every child.
     func clearChildren(): void {
         if _children != null {
-            for child: _children {
-                child.0._parent = Weak[ViewBase]()
-                child.0._rootParent = Weak[ViewBase]()
-            }
             _children.clear()
         }
     }
 
     /// Writes `<tag attrs>children</tag>` to `os`: attributes through `renderAttributes` (escaped), then each
-    /// child's `render`. A void tag writes `<tag attrs />`; a view with no tag writes only its children.
+    /// child's `render`, each in a frame for this view under `scope`. A void tag writes `<tag attrs />`; a view with
+    /// no tag writes only its children.
     @override
-    virtual func render(os: &OutputStream): void {
+    virtual func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         if _tag == null || _tag.empty() {
-            if _children != null {
-                for child: _children {
-                    child.0.render(os)
-                }
-            }
+            renderChildren(os, scope)
             return
         }
 
@@ -593,12 +615,18 @@ pub class View: ViewBase {
         }
 
         os << ">"
-        if _children != null {
-            for child: _children {
-                child.0.render(os)
-            }
-        }
+        renderChildren(os, scope)
         os << "</" << _tag << ">"
+    }
+
+    - func renderChildren(os: &OutputStream, scope: &const RenderScope?): void {
+        if _children == null {
+            return
+        }
+        var frame = RenderScope(this, scope)
+        for child: _children {
+            child.0.render(os, &frame)
+        }
     }
 
     /// Renders this view into a new String and returns it.
@@ -617,10 +645,6 @@ pub class View: ViewBase {
     /// The number of children.
     @inline
     const func childrenCount() => _children != null ? _children.size() : 0
-
-    /// The parent view, or null for a root.
-    @inline
-    func parent(): ViewBase? => _parent.upgrade()
 }
 
 @scoped
@@ -666,7 +690,6 @@ pub func HxNotEmpty[T](name: string, value: &const T) => _HxNotEmpty[T](name, va
 test "View creation and basic properties" {
     var view = View()
     ok!(view.childrenCount() == 0)
-    ok!(!view.parent())
 }
 
 test "View attribute management" {
@@ -733,15 +756,6 @@ test "View rendering basic structure" {
     ok!(html != null)
     // Should contain opening tag
     ok!(html.contains("<div"))
-}
-
-test "View parent-child relationship" {
-    var parent = View()
-    var child = View()
-
-    ok!(!child.parent())
-    parent.addChild(child)
-    ok!(!!child.parent())
 }
 
 test "CxymlOutputStream basic escaping" {
@@ -974,18 +988,4 @@ test "View with no tag renders only its children" {
 
     var empty = View()
     ok!(empty.renderToString() == "")
-}
-
-test "setParent clears the cached root" {
-    var rootA = View()
-    var rootB = View()
-    var child = View()
-    rootA.setId("a".S)
-    rootB.setId("b".S)
-    child.setParent(&rootA)
-    var first = child.rootParent()
-    ok!(first && (*first).getId() == "a".S)
-    child.setParent(&rootB)
-    var second = child.rootParent()
-    ok!(second && (*second).getId() == "b".S)
 }

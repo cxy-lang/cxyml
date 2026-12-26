@@ -1,6 +1,6 @@
 module elements
 
-import { View, ViewBase, htmlEscape } from "./view.cxy"
+import { View, ViewBase, RenderScope, htmlEscape } from "./view.cxy"
 
 /// A text node: renders its content HTML-escaped, with no tag around it.
 pub class Text: View {
@@ -25,7 +25,7 @@ pub class Text: View {
 
     /// Writes the content to `os`, HTML-escaped; nothing when it is null.
     @override
-    func render(os: &OutputStream): void {
+    func render(os: &OutputStream, scope: &const RenderScope? = null): void {
         if _content != null {
             htmlEscape(os, _content)
         }
