@@ -1,20 +1,20 @@
 package:
   name: cxyml
-  version: 0.2.3
-  author: Carter Mbotho<lastcarter@gmail.com>
-  description: Compile-time server-side rendering (SSR) library for Cxy — write HTML components in XML-like markup, compiled to direct stream writes with zero runtime parsing
+  version: 0.2.4
+  author: "Carter Mbotho<lastcarter@gmail.com>"
+  description: "Compile-time server-side rendering (SSR) library for Cxy — write HTML components in XML-like markup, compiled to direct stream writes with zero runtime parsing"
   license: MIT
 
 builds:
   cxyml-plugin:
     entry: src/plugin/index.cxy
     output: cxyml
-  users-example:
-    entry: examples/users.cxy
-    output: users
   greeting-example:
     entry: examples/greeting.cxy
     output: greeting
+  users-example:
+    entry: examples/users.cxy
+    output: users
   page-example:
     entry: examples/page.cxy
     output: page
@@ -23,13 +23,22 @@ dependencies:
   - name: cxy-core
     path: ../cxy-core
 
-dev-dependencies: []
-
-tests:
-  - file: "src/*.cxy"
-  - file: "tests/render/*.cxy"
+install:
+  - name: cxyml
+    plugin: src/plugin/index.cxy
 
 scripts:
+  build-plugin:
+    inputs:
+      - "src/plugin/**/*.cxy"
+    outputs:
+      - "{{BUILD_DIR}}/plugins/cxyml"
+    command: "mkdir -p {{BUILD_DIR}}/plugins\ncxy build --plugin {{SOURCE_DIR}}/src/plugin/index.cxy \\\n  --build-dir {{BUILD_DIR}}/plugins -o cxyml\n"
+  run-tests:
+    depends:
+      - build-tests
+    command: "{{BUILD_DIR}}/cxyml-tests"
+  test-plugin: "cxy test {{SOURCE_DIR}}/src/plugin/lexer.cxy\ncxy test {{SOURCE_DIR}}/src/plugin/parser.cxy\ncxy test {{SOURCE_DIR}}/src/plugin/codegen.cxy\n"
   build-tests:
     inputs:
       - src/plugin-c/lexer.c
@@ -39,38 +48,8 @@ scripts:
       - "tests/**/*.c"
     outputs:
       - "{{BUILD_DIR}}/cxyml-tests"
-    command: |
-      SOURCES="{{SOURCE_DIR}}/src/plugin-c/lexer.c {{SOURCE_DIR}}/src/plugin-c/parser.c \
-        {{SOURCE_DIR}}/src/plugin-c/codegen.c"
-      CFLAGS="-I $CXY_ROOT/include -L $CXY_ROOT/lib -l cxy-plugin"
-      if [ $(uname) = "Darwin" ]; then
-        CFLAGS="$CFLAGS -D_DARWIN_C_SOURCE"
-      fi
-      cc $CFLAGS -o {{SCRIPT_OUTPUTS}} ${SOURCES} {{SOURCE_DIR}}/tests/plugin/main.c
+    command: "SOURCES=\"{{SOURCE_DIR}}/src/plugin-c/lexer.c {{SOURCE_DIR}}/src/plugin-c/parser.c \\\n  {{SOURCE_DIR}}/src/plugin-c/codegen.c\"\nCFLAGS=\"-I $CXY_ROOT/include -L $CXY_ROOT/lib -l cxy-plugin\"\nif [ $(uname) = \"Darwin\" ]; then\n  CFLAGS=\"$CFLAGS -D_DARWIN_C_SOURCE\"\nfi\ncc $CFLAGS -o {{SCRIPT_OUTPUTS}} ${SOURCES} {{SOURCE_DIR}}/tests/plugin/main.c\n"
 
-  run-tests:
-    depends: [ build-tests ]
-    command: "{{BUILD_DIR}}/cxyml-tests"
-  build-plugin:
-    inputs:
-      - "src/plugin/**/*.cxy"
-    outputs:
-      - "{{BUILD_DIR}}/plugins/cxyml"
-    command: |
-      mkdir -p {{BUILD_DIR}}/plugins
-      cxy build --plugin {{SOURCE_DIR}}/src/plugin/index.cxy \
-        --build-dir {{BUILD_DIR}}/plugins -o cxyml
-  test-plugin:
-    command: |
-      cxy test {{SOURCE_DIR}}/src/plugin/lexer.cxy
-      cxy test {{SOURCE_DIR}}/src/plugin/parser.cxy
-      cxy test {{SOURCE_DIR}}/src/plugin/codegen.cxy
-
-
-install:
-  - name: cxyml
-    plugin:
-      entry: src/plugin/index.cxy
-      inputs:
-        - "src/plugin/**/*.cxy"
-    required: true
+tests:
+  - file: "src/*.cxy"
+  - file: "tests/render/*.cxy"
