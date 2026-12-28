@@ -11,6 +11,7 @@ module cxyml_plugin
 // Generated code writes to `os` and passes the render scope `scope` to children and actions, unless the call names
 // the stream (and the scope) itself.
 
+import { Vector } from "stdlib/vector.cxy"
 import { HashMap } from "stdlib/hash.cxy"
 import { readAll, Stat, stat as osStat } from "stdlib/os.cxy"
 import {
@@ -119,6 +120,9 @@ func loadCachedFile(
         col: 1,
         endRow: 1,
         endCol: 1,
+        offset: 0,
+        endOffset: 0,
+        hasOffset: true,
         isExternal: true
     }
     var doc = parseMarkup(src.view(), &origin, diags)
@@ -140,6 +144,220 @@ func reportDiags(ctx: &PluginCtx, anchorSpan: CxyPluginSpan, diags: DiagList): v
         }
         i += 1
     }
+}
+
+// ============================================================================
+// Inline string literal -> host file byte-offset map
+// ============================================================================
+
+func isHexChar(c: char): bool =>
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+
+func isKnownEscapeChar(c: char): bool {
+    switch c {
+        case 'n', 'r', 't', 'f', 'v', 'b', 'a', 'e', '"', '\'', '\\', '$' => return true
+        ... => return false
+    }
+    return false
+}
+
+// Mirrors `@cxy-core/src/base/strings.cxy:decodeEscapeFull(s, i, false)`.
+func escapeConsumedBytes(s: strview, i: u64): u64 {
+    if i + 1 >= s.size() || s.[i] != '\\' { return 1 }
+    var n = s.[i + 1]
+    if n == 'x' {
+        var consumed = 0.u64
+        while consumed < 2 && i + 2 + consumed < s.size() && isHexChar(s.[i + 2 + consumed]) {
+            consumed += 1
+        }
+        if consumed > 0 { return 2 + consumed }
+    }
+    if n >= '0' && n <= '7' {
+        var consumed = 1.u64
+        while consumed < 3 && i + 1 + consumed < s.size() {
+            var c = s.[i + 1 + consumed]
+            if c < '0' || c > '7' { break }
+            consumed += 1
+        }
+        return 1 + consumed
+    }
+    if isKnownEscapeChar(n) { return 2 }
+    return 1
+}
+
+func mapUnescapedOffsets(
+    slice: strview,
+    rawOffsets: Vector[u32],
+    baseOffset: u32,
+    rawStart: u64
+): Vector[u32] {
+    var out = Vector[u32]()
+    var i = 0.u64
+    while i < slice.size() {
+        var hostOff = rawOffsets != null
+            ? rawOffsets.[<i32>i]
+            : baseOffset + <u32>(rawStart + i)
+        out.push(hostOff)
+        i += escapeConsumedBytes(slice, i)
+    }
+    var endOff = rawOffsets != null
+        ? rawOffsets.[<i32>slice.size()]
+        : baseOffset + <u32>(rawStart + slice.size())
+    out.push(endOff)
+    return &&out
+}
+
+// Builds a byte-position table of length `unquoteString(raw).size() + 1` mapping
+// every byte of the unquoted template back to its exact host-file byte offset.
+func buildInlineOffsetMap(raw: strview, baseOffset: u32): Vector[u32] {
+    var out = Vector[u32]()
+    // 1. Raw strings: r"...", r#"..."#, ...
+    if raw.size() >= 3 && raw.[0] == 'r' {
+        var hashes = 0.u64
+        while 1 + hashes < raw.size() && raw.[1 + hashes] == '#' {
+            hashes += 1
+        }
+        var openEnd = 1 + hashes + 1
+        var closeLen = 1 + hashes
+        if openEnd <= raw.size() && raw.[1 + hashes] == '"' && raw.size() >= openEnd + closeLen {
+            var contentLen = raw.size() - openEnd - closeLen
+            var i = 0.u64
+            while i <= contentLen {
+                out.push(baseOffset + <u32>(openEnd + i))
+                i += 1
+            }
+            return &&out
+        }
+    }
+
+    // 2. Triple-quoted strings: """...""" (dedent + unescape, matching `cxy-core`)
+    if raw.size() >= 6 && raw.startswith("\"\"\"".s) && raw.endswith("\"\"\"".s) {
+        var inner = raw.substr(3, <i64>(raw.size() - 6))
+        var hasNl = false
+        var scan = 0.u64
+        while scan < inner.size() {
+            if inner.[scan] == '\n' { hasNl = true; break }
+            scan += 1
+        }
+        if !hasNl {
+            return mapUnescapedOffsets(inner, null, baseOffset, 3)
+        }
+
+        var start = 0.u64
+        if inner.size() >= 2 && inner.[0] == '\r' && inner.[1] == '\n' {
+            start = 2
+        } else if inner.size() >= 1 && inner.[0] == '\n' {
+            start = 1
+        }
+
+        var end = inner.size()
+        var indent = 0.u64
+        var hasClosingIndent = false
+        var lastNl = end
+        var k = end
+        while k > start {
+            k -= 1
+            if inner.[k] == '\n' {
+                lastNl = k
+                break
+            }
+        }
+        if lastNl < end {
+            var allSpace = true
+            var j = lastNl + 1
+            while j < end {
+                var ch = inner.[j]
+                if ch != ' ' && ch != '\t' {
+                    allSpace = false
+                    break
+                }
+                j += 1
+            }
+            if allSpace {
+                indent = end - (lastNl + 1)
+                hasClosingIndent = true
+                if indent > 0 {
+                    end = lastNl
+                    if end > start && inner.[end - 1] == '\r' {
+                        end -= 1
+                    }
+                } else {
+                    end = lastNl + 1
+                }
+            }
+        }
+
+        if !hasClosingIndent {
+            var minInd = 0xFFFFFFFFFFFFFFFF.u64
+            var p = start
+            while p < end {
+                var lineStart = p
+                while p < end && inner.[p] != '\n' { p += 1 }
+                var lineEnd = p
+                if lineEnd > lineStart && inner.[lineEnd - 1] == '\r' { lineEnd -= 1 }
+                var ws = lineStart
+                while ws < lineEnd && (inner.[ws] == ' ' || inner.[ws] == '\t') { ws += 1 }
+                if ws < lineEnd {
+                    var ind = ws - lineStart
+                    if ind < minInd { minInd = ind }
+                }
+                if p < end && inner.[p] == '\n' { p += 1 }
+            }
+            if minInd < 0xFFFFFFFFFFFFFFFF.u64 { indent = minInd }
+        }
+
+        var dedentStr = String()
+        var dedentOffs = Vector[u32]()
+        var p = start
+        while p < end {
+            var stripped = 0.u64
+            while p < end && stripped < indent && (inner.[p] == ' ' || inner.[p] == '\t') {
+                p += 1
+                stripped += 1
+            }
+            while p < end {
+                var ch = inner.[p]
+                dedentStr << ch
+                dedentOffs.push(baseOffset + <u32>(3 + p))
+                p += 1
+                if ch == '\n' { break }
+            }
+        }
+        dedentOffs.push(baseOffset + <u32>(3 + end))
+        return mapUnescapedOffsets(dedentStr.view(), dedentOffs, baseOffset, 3)
+    }
+
+    // 3. Regular quoted string: "..."
+    var start = 0.u64
+    while start < raw.size() && raw.[start] != '"' {
+        start += 1
+    }
+    if start + 1 >= raw.size() {
+        var i = 0.u64
+        while i <= raw.size() {
+            out.push(baseOffset + <u32>i)
+            i += 1
+        }
+        return &&out
+    }
+    var end = raw.[raw.size() - 1] == '"' ? raw.size() - 1 : raw.size()
+    if end <= start + 1 {
+        out.push(baseOffset + <u32>(start + 1))
+        return &&out
+    }
+    return mapUnescapedOffsets(raw.substr(start + 1, <i64>(end - start - 1)), null, baseOffset, start + 1)
+}
+
+func locFromSpan(file: strview, sp: CxyPluginSpan): CxymlLoc => CxymlLoc{
+    file: String(file),
+    row: sp.line + 1,
+    col: sp.col + 1,
+    endRow: sp.line + 1,
+    endCol: sp.col + 1,
+    offset: sp.offset,
+    endOffset: sp.offset + sp.len,
+    hasOffset: sp.len > 0,
+    isExternal: false
 }
 
 // ============================================================================
@@ -165,6 +383,8 @@ func renderAction(rawCtx: ^const CxyPluginActionCtx, userData: ^void): bool {
 
     var osRefText = "os".s
     var scopeRefText = "scope".s
+    var osLoc = CxymlLoc{}
+    var scopeLoc = CxymlLoc{}
     var markupArg = *ctx.arg(0)
 
     if argc >= 2 {
@@ -177,6 +397,7 @@ func renderAction(rawCtx: ^const CxyPluginActionCtx, userData: ^void): bool {
             return false
         }
         osRefText = streamArg.raw()
+        osLoc = locFromSpan(ctx.callSiteFile(), streamArg.span())
         markupArg = *ctx.arg(1)
     }
 
@@ -190,6 +411,7 @@ func renderAction(rawCtx: ^const CxyPluginActionCtx, userData: ^void): bool {
             return false
         }
         scopeRefText = scopeArg.raw()
+        scopeLoc = locFromSpan(ctx.callSiteFile(), scopeArg.span())
         markupArg = *ctx.arg(2)
     }
 
@@ -212,15 +434,20 @@ func renderAction(rawCtx: ^const CxyPluginActionCtx, userData: ^void): bool {
             return false
         }
     } else {
+        var mSpan = markupArg.span()
+        var offsetMap = buildInlineOffsetMap(markupArg.raw(), mSpan.offset)
         var origin = CxymlLoc{
             file: String(ctx.callSiteFile()),
-            row: ctx.callSiteLine(),
-            col: ctx.callSiteCol(),
-            endRow: ctx.callSiteLine(),
-            endCol: ctx.callSiteCol(),
+            row: mSpan.line + 1,
+            col: mSpan.col + 1,
+            endRow: mSpan.line + 1,
+            endCol: mSpan.col + 1,
+            offset: mSpan.offset,
+            endOffset: mSpan.offset,
+            hasOffset: true,
             isExternal: false
         }
-        doc = parseMarkup(markup, &origin, diags)
+        doc = parseMarkup(markup, &origin, diags, offsetMap)
     }
 
     if diags.hasErrors() {
@@ -229,7 +456,7 @@ func renderAction(rawCtx: ^const CxyPluginActionCtx, userData: ^void): bool {
     }
 
     var b = ctx.newBuilder()
-    if !generateDocument(doc, osRefText, b, S_NAMES, diags, scopeRefText) {
+    if !generateDocument(doc, osRefText, b, S_NAMES, diags, scopeRefText, &&osLoc, &&scopeLoc) {
         reportDiags(&ctx, markupArg.span(), diags)
         return false
     }

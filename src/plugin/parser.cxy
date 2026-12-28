@@ -275,6 +275,7 @@ class CxymlParser {
         var hasAction = false
         var actionId = "".s
         var tag = rawTag
+        var tagLoc = CxymlLoc.clone(&tagTok.loc)
 
         // Check for @action:tag syntax
         if !rawTag.empty() && rawTag.[0] == '@' {
@@ -285,6 +286,11 @@ class CxymlParser {
                         hasAction = true
                         actionId = rawTag.substr(1, <i64>(ci - 1))
                         tag = rawTag.substr(ci + 1)
+                        var prefixLen = <u32>(ci + 1)
+                        tagLoc.col += prefixLen
+                        if tagLoc.hasOffset {
+                            tagLoc.offset += prefixLen
+                        }
                     }
                     break
                 }
@@ -303,6 +309,7 @@ class CxymlParser {
                 kind: CxymlNodeKind.Element,
                 loc: CxymlLoc.clone(&openTok.loc),
                 tag: String(tag),
+                tagLoc: &&tagLoc,
                 actionId: String(actionId),
                 hasActionId: hasAction,
                 selfClosing: true,
@@ -335,6 +342,7 @@ class CxymlParser {
                 kind: CxymlNodeKind.Element,
                 loc: CxymlLoc.clone(&openTok.loc),
                 tag: String(tag),
+                tagLoc: &&tagLoc,
                 actionId: String(actionId),
                 hasActionId: hasAction,
                 selfClosing: true,
@@ -401,6 +409,7 @@ class CxymlParser {
             kind: CxymlNodeKind.Element,
             loc: CxymlLoc.clone(&openTok.loc),
             tag: String(tag),
+            tagLoc: &&tagLoc,
             actionId: String(actionId),
             hasActionId: hasAction,
             selfClosing: false,
@@ -621,9 +630,14 @@ class CxymlParser {
     }
 }
 
-pub func parseMarkup(src: strview, origin: &const CxymlLoc, diags: DiagList): CxymlDoc {
+pub func parseMarkup(
+    src: strview,
+    origin: &const CxymlLoc,
+    diags: DiagList,
+    offsetMap: Vector[u32] = null
+): CxymlDoc {
     var doc = CxymlDoc()
-    var lexer = CxymlLexer(src, origin, diags)
+    var lexer = CxymlLexer(src, origin, diags, offsetMap)
     var parser = CxymlParser(lexer, doc, diags)
     parser.parse()
     return doc

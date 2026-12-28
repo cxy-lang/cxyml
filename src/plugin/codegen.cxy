@@ -124,6 +124,11 @@ struct ParsedExpr {
     ok = false
     tree: SyntaxTree = null
     rootIdx: u32 = NO_ELEMENT
+    hasOrigin = false
+    origStart = 0.u32
+    origEnd = 0.u32
+    origFile = "".S
+    isOneToOne = false
 }
 
 func parseCxyExpr(exprText: strview, loc: &const CxymlLoc, diags: DiagList): ParsedExpr {
@@ -161,7 +166,21 @@ func parseCxyExpr(exprText: strview, loc: &const CxymlLoc, diags: DiagList): Par
         }
         return ParsedExpr{ok: false}
     }
-    return ParsedExpr{ok: true, tree: t, rootIdx: ch}
+    var hasOrigin = loc.hasOffset && loc.endOffset > loc.offset
+    var origStart = hasOrigin ? loc.offset : 0.u32
+    var origEnd = hasOrigin ? loc.endOffset : 0.u32
+    var origFile = (hasOrigin && loc.isExternal) ? String(loc.file.view()) : "".S
+    var isOneToOne = hasOrigin && (origEnd - origStart) == <u32>trimmed.size()
+    return ParsedExpr{
+        ok: true,
+        tree: t,
+        rootIdx: ch,
+        hasOrigin,
+        origStart,
+        origEnd,
+        origFile: &&origFile,
+        isOneToOne
+    }
 }
 
 // ============================================================================
@@ -174,11 +193,9 @@ class CodegenCtx {
     - _names: CxymlNames;
     - _diags: DiagList;
     - _isDefaultOs = true;
-    - _osTree: SyntaxTree = null;
-    - _osRootIdx: u32 = NO_ELEMENT;
+    - _osExpr = ParsedExpr{};
     - _isDefaultScope = true;
-    - _scopeTree: SyntaxTree = null;
-    - _scopeRootIdx: u32 = NO_ELEMENT;
+    - _scopeExpr = ParsedExpr{};
     - _varCounter = 0.u32;
     - _staticBuf = "".S;
 
@@ -188,7 +205,9 @@ class CodegenCtx {
         names: CxymlNames,
         diags: DiagList,
         osRefText: strview,
-        scopeRefText: strview
+        scopeRefText: strview,
+        osLoc: &const CxymlLoc,
+        scopeLoc: &const CxymlLoc
     ) {
         _doc = doc
         _b = b
@@ -198,21 +217,34 @@ class CodegenCtx {
             _isDefaultOs = true
         } else {
             _isDefaultOs = false
-            var pe = parseCxyExpr(osRefText, &CxymlLoc{}, diags)
+            var pe = parseCxyExpr(osRefText, osLoc, diags)
             if pe.ok {
-                _osTree = pe.tree
-                _osRootIdx = pe.rootIdx
+                _osExpr = &&pe
             }
         }
         if scopeRefText.empty() || scopeRefText == "scope".s {
             _isDefaultScope = true
         } else {
             _isDefaultScope = false
-            var pe = parseCxyExpr(scopeRefText, &CxymlLoc{}, diags)
+            var pe = parseCxyExpr(scopeRefText, scopeLoc, diags)
             if pe.ok {
-                _scopeTree = pe.tree
-                _scopeRootIdx = pe.rootIdx
+                _scopeExpr = &&pe
             }
+        }
+    }
+
+    - func graftExpr(pe: &const ParsedExpr): void {
+        if pe.hasOrigin {
+            _b.graftSubtreeAt(
+                pe.tree,
+                pe.rootIdx,
+                pe.origStart,
+                pe.origEnd,
+                pe.origFile.view(),
+                pe.isOneToOne
+            )
+        } else {
+            _b.graftSubtree(pe.tree, pe.rootIdx)
         }
     }
 
@@ -225,16 +257,16 @@ class CodegenCtx {
     - func emitOsRef(): void {
         if _isDefaultOs {
             _b.pathIdent("os".s, _names.os)
-        } else if _osTree != null && _osRootIdx != NO_ELEMENT {
-            _b.graftSubtree(_osTree, _osRootIdx)
+        } else if _osExpr.ok && _osExpr.tree != null && _osExpr.rootIdx != NO_ELEMENT {
+            graftExpr(&_osExpr)
         } else {
             _b.pathIdent("os".s, _names.os)
         }
     }
 
     - func emitScopeRef(): void {
-        if !_isDefaultScope && _scopeTree != null && _scopeRootIdx != NO_ELEMENT {
-            _b.graftSubtree(_scopeTree, _scopeRootIdx)
+        if !_isDefaultScope && _scopeExpr.ok && _scopeExpr.tree != null && _scopeExpr.rootIdx != NO_ELEMENT {
+            graftExpr(&_scopeExpr)
         } else {
             _b.pathIdent("scope".s, _names.scope)
         }
@@ -273,7 +305,14 @@ class CodegenCtx {
         _b.pathIdent("_xmlStream".s, _names.xmlStream)
     }
 
-    - func emitTagPath(tag: strview): void {
+    - func emitTagPath(tag: strview, tagLoc: &const CxymlLoc): void {
+        if tagLoc.hasOffset && tagLoc.endOffset > tagLoc.offset {
+            var pe = parseCxyExpr(tag, tagLoc, null)
+            if pe.ok {
+                graftExpr(&pe)
+                return
+            }
+        }
         // Support plain component names (`Badge`) and dotted paths (`Ui.Badge`)
         if !tag.find(".".s) {
             _b.pathIdent(tag)
@@ -320,7 +359,7 @@ class CodegenCtx {
         _b.startBinaryExpr()
         emitXmlStreamRef()
         _b.binaryOp(SyntaxKind.Shl, "<<".s)
-        _b.graftSubtree(pe.tree, pe.rootIdx)
+        graftExpr(pe)
         _b.finishBinaryExpr()
         _b.finishExprStmt()
     }
@@ -379,7 +418,21 @@ class CodegenCtx {
                 return false
             }
 
-            var pe = parseCxyExpr(rawExpr, &attr.valueLoc, _diags)
+            var exprLoc = CxymlLoc.clone(&attr.valueLoc)
+            if exprLoc.hasOffset && (exprLoc.endOffset - exprLoc.offset) == <u32>val.size() {
+                var leadWs = 0.u64
+                while leadWs < rawExpr.size() && isAsciiSpace(rawExpr.[leadWs]) {
+                    leadWs += 1
+                }
+                var trailWs = 0.u64
+                while trailWs < rawExpr.size() - leadWs &&
+                      isAsciiSpace(rawExpr.[rawExpr.size() - 1 - trailWs]) {
+                    trailWs += 1
+                }
+                exprLoc.offset = attr.valueLoc.offset + <u32>(openIdx + 2 + leadWs)
+                exprLoc.endOffset = attr.valueLoc.offset + <u32>(<u64>closeIdx - trailWs)
+            }
+            var pe = parseCxyExpr(rawExpr, &exprLoc, _diags)
             if !pe.ok { return false }
 
             flushStatic()
@@ -411,7 +464,7 @@ class CodegenCtx {
                 _b.comma()
                 emitXmlStreamRef()
                 _b.comma()
-                _b.graftSubtree(pe.tree, pe.rootIdx)
+                graftExpr(&pe)
                 _b.finishMacroCall()
                 _b.finishExprStmt()
                 ai += 1
@@ -562,13 +615,13 @@ class CodegenCtx {
         // var _cxymlN = TagName(args...)
         _b.startVarDecl(varName.view(), false, varNameId)
         _b.startCall()
-        emitTagPath(tag.view())
+        emitTagPath(tag.view(), &_doc.nodes.[<i32>nodeIdx].tagLoc)
         _b.startArgList()
         var pi = 0.u64
         while pi < isExprArg.size() {
             if pi > 0 { _b.comma() }
             if isExprArg.[<i32>pi] {
-                _b.graftSubtree(parsedArgs.[<i32>pi].tree, parsedArgs.[<i32>pi].rootIdx)
+                graftExpr(&parsedArgs.[<i32>pi])
             } else {
                 _b.stringLit(strArgs.[<i32>pi].view())
             }
@@ -602,7 +655,7 @@ class CodegenCtx {
         // var _cxymlN = cxymlInsertView!(viewExpr): an owner of the view, so a `&const` borrow renders
         _b.startVarDecl(varName.view(), false, varNameId)
         _b.startMacroCall("cxymlInsertView".s, _names.cxymlInsertView)
-        _b.graftSubtree(pe.tree, pe.rootIdx)
+        graftExpr(&pe)
         _b.finishMacroCall()
         _b.finishVarDecl()
 
@@ -638,7 +691,7 @@ class CodegenCtx {
 
         _b.startIfStmt()
         _b.punct(SyntaxKind.LParen, "(".s)
-        _b.graftSubtree(condPe.tree, condPe.rootIdx)
+        graftExpr(&condPe)
         _b.punct(SyntaxKind.RParen, ")".s)
         _b.ws()
 
@@ -685,7 +738,7 @@ class CodegenCtx {
 
         var iterVar = String(_doc.nodes.[<i32>nodeIdx].iterVar.view())
         _b.startForStmt(iterVar.view(), false)
-        _b.graftSubtree(rangePe.tree, rangePe.rootIdx)
+        graftExpr(&rangePe)
         _b.finishForHeader()
 
         _b.startBlockStmt()
@@ -768,9 +821,11 @@ pub func generateDocument(
     b: AstBuilder,
     names: CxymlNames,
     diags: DiagList,
-    scopeRefText: strview = "scope".s
+    scopeRefText: strview = "scope".s,
+    osLoc: CxymlLoc = CxymlLoc{},
+    scopeLoc: CxymlLoc = CxymlLoc{}
 ): bool {
-    var cg = CodegenCtx(doc, b, names, diags, osRefText, scopeRefText)
+    var cg = CodegenCtx(doc, b, names, diags, osRefText, scopeRefText, &osLoc, &scopeLoc)
     if diags != null && diags.hasErrors() {
         return false
     }
@@ -922,4 +977,45 @@ test "codegen: diagnostics for event handlers, component errors, and invalid exp
     var doc7 = parseMarkup("<p>{{ 1 + }}</p>".s, &origin, d7)
     ok!(!generateDocument(doc7, "os".s, AstBuilder(interner), CxymlNames{}, d7))
     ok!(d7.hasErrors())
+}
+
+test "codegen: records source-origin offsets for components, interpolations, and external files" {
+    var interner = Interner()
+    var markup = "<DateTime v={{ ts }} /><span class=\"a {{ cls }}\">{{ msg }}</span>".s
+    var origin = CxymlLoc{
+        file: "page.cxyml".S,
+        row: 1,
+        col: 1,
+        offset: 0,
+        endOffset: 0,
+        hasOffset: true,
+        isExternal: true
+    }
+    var diags = DiagList()
+    var doc = parseMarkup(markup, &origin, diags)
+    ok!(!diags.hasErrors())
+    var b = AstBuilder(interner)
+    ok!(generateDocument(doc, "os".s, b, CxymlNames{}, diags))
+    ok!(!diags.hasErrors())
+
+    var origs = b.origins()
+    ok!(origs.size() >= 4)
+
+    var foundTag = false
+    var foundTs = false
+    var foundCls = false
+    var foundMsg = false
+    var i = 0.u64
+    while i < origs.size() {
+        var o = &origs.[<i32>i]
+        ok!(o.file.view() == "page.cxyml".s)
+        ok!(o.isOneToOne)
+        var slice = markup.substr(o.origStart, <i64>(o.origEnd - o.origStart))
+        if slice == "DateTime".s { foundTag = true }
+        if slice == "ts".s { foundTs = true }
+        if slice == "cls".s { foundCls = true }
+        if slice == "msg".s { foundMsg = true }
+        i += 1
+    }
+    ok!(foundTag && foundTs && foundCls && foundMsg)
 }

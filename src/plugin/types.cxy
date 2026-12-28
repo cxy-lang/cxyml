@@ -72,6 +72,9 @@ pub struct CxymlLoc {
     col = 1.u32
     endRow = 1.u32
     endCol = 1.u32
+    offset = 0.u32
+    endOffset = 0.u32
+    hasOffset = false
     isExternal = false
 
     @static func clone(loc: &const CxymlLoc): CxymlLoc => CxymlLoc{
@@ -80,6 +83,9 @@ pub struct CxymlLoc {
         col: loc.col,
         endRow: loc.endRow,
         endCol: loc.endCol,
+        offset: loc.offset,
+        endOffset: loc.endOffset,
+        hasOffset: loc.hasOffset,
         isExternal: loc.isExternal
     }
 }
@@ -220,6 +226,7 @@ pub struct CxymlNode {
 
     // Element fields
     tag = "".S
+    tagLoc = CxymlLoc{}
     actionId = "".S
     hasActionId = false
     selfClosing = false

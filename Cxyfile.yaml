@@ -22,7 +22,7 @@ builds:
 dependencies:
   - name: cxy-core
     repository: "https://github.com/cxy-lang/cxy-core.git"
-    version: "*"
+    version: "^0.1.2"
 
 install:
   - name: cxyml
